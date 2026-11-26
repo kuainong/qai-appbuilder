@@ -16,10 +16,12 @@
 // =============================================================================
 
 import aiCoding from "./en/aiCoding";
+import aiHubDevice from "./en/aiHubDevice";
 import app from "./en/app";
 import appBuilder from "./en/appBuilder";
 import appConfig from "./en/appConfig";
 import auth from "./en/auth";
+import builderEnv from "./en/builderEnv";
 import channels from "./en/channels";
 import chat from "./en/chat";
 import chatErrors from "./en/chatErrors";
@@ -84,10 +86,12 @@ import userMessageJump from "./en/userMessageJump";
 
 const en = {
   aiCoding,
+  aiHubDevice,
   app,
   appBuilder,
   appConfig,
   auth,
+  builderEnv,
   channels,
   chat,
   chatErrors,

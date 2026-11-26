@@ -64,6 +64,7 @@ is the canonical location for adapter wiring.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,8 +95,12 @@ from qai.chat.adapters import (
     LlmFeatureItemExtractor,
     LlmIntentClassifier,
     LocalModelStreamAdapter,
+    MCP_MANAGE_TOOL_SCHEMA,
+    McpManageToolHandler,
     McpServerRegistry,
     OfflinePromptEnhancer,
+    SKILL_INSTALL_TOOL_SCHEMA,
+    SkillInstallToolHandler,
     OfflineTitleGenerator,
     ProviderAwareModelResolver,
     QueuedSubAgentSessionRepository,
@@ -1306,6 +1311,12 @@ def build_chat_services(container: Container) -> ChatServices:
         container=container,
         runtime_limit_store=runtime_limit_store,
     )
+    # ----- Per-family max_tokens override table (Q2, 2026-11) -----
+    # Read once here (static config, not a mutable runtime cache) from
+    # config/model_family_overrides.json and threaded into the routing
+    # wrapper below. See ``_load_family_max_tokens_overrides`` for the file
+    # format / robustness contract.
+    family_max_tokens_overrides = _load_family_max_tokens_overrides(container)
     tools = RegistryBackedToolInvocation()
     abort_registry = InMemoryStreamAbortRegistry()
     chat_stream_broadcaster = ChatStreamBroadcaster()
@@ -1341,14 +1352,18 @@ def build_chat_services(container: Container) -> ChatServices:
     _model_catalog = getattr(container, "model_catalog", None)
     _provider_registry = getattr(_model_catalog, "provider_registry", None)
     if _provider_registry is not None:
+        from ._local_service_endpoint_bridge import make_local_models_lookup
         from ._model_resolver_bridge import ModelCatalogProviderLookupBridge
 
+        # DI-order fix: ``model_runtime`` is assigned AFTER chat services are
+        # built, so an eager ``list_models_use_case`` read here is always
+        # ``None`` and ``context_window()`` then raises
+        # ``MissingModelContextLengthError`` for every ``local::`` turn; the
+        # lookup bridge resolves ``model_runtime`` lazily on each call.
         _provider_lookup = ModelCatalogProviderLookupBridge(
             provider_registry=_provider_registry,
             secret_store=getattr(container, "secret_store", None),
-            local_models=getattr(
-                getattr(container, "model_runtime", None), "list_models_use_case", None
-            ),
+            local_models=make_local_models_lookup(container),
         )
     # Local Genie service endpoint provider (V1 ``_stream_local`` parity):
     # resolves ``http://127.0.0.1:<port>/v1`` from the live model_runtime
@@ -1402,6 +1417,12 @@ def build_chat_services(container: Container) -> ChatServices:
             api_key=resolved.api_key,
             model_name=resolved.model_id or "local",
             timeout_seconds=_local_stream_timeout,
+            # The local adapter's stream-status handling needs to know whether
+            # the on-device GenieAPIService is actually running so it can
+            # distinguish a genuinely offline endpoint from a slow
+            # "warming up" one. Cross-context read stays in the apps bridge
+            # (qai.chat never imports qai.model_runtime).
+            service_running_provider=_local_endpoint_provider.is_running,
         )
 
     # Query-service routing (internal-only): a ``query::<id>`` model hint is
@@ -1430,6 +1451,7 @@ def build_chat_services(container: Container) -> ChatServices:
         runtime_limit_store=runtime_limit_store,
         local_stream_factory=_local_stream_factory,
         query_stream_factory=_query_stream_factory,
+        family_max_tokens_overrides=family_max_tokens_overrides,
         # Forward the configured cloud stream base timeout so per-provider
         # transports built by ``_transport_for`` use the SAME (long, idle-gap)
         # read window as ``default_llm`` instead of falling back to the
@@ -1844,6 +1866,20 @@ def build_chat_services(container: Container) -> ChatServices:
             # agent's handler, so the sub-agents it spawns sit at depth 1.
             bridge=sub_agent_bridge,
             parent_depth=0,
+            # Unified local/cloud sub-agent skill catalog: the lambda is
+            # deliberately NOT hoisted -- ``_skill_catalog_provider`` /
+            # ``_local_skill_catalog_provider`` are constructed FURTHER DOWN
+            # in this same function, and a lambda resolves its free variables
+            # by name at CALL time (a general sub-agent dispatch, long after
+            # ``build_chat_services`` returned), so the closure is safe while
+            # moving the definitions up here would not be.
+            skill_catalog_rows_provider=lambda is_local: (
+                tuple(_local_skill_catalog_provider())
+                if is_local
+                else tuple(
+                    (Path(p).parent.name, u, p) for p, u in _skill_catalog_provider()
+                )
+            ),
         )
         # Close the late-bound cycle: the bridge's factory resolves this
         # handler at spawn time.
@@ -2187,6 +2223,21 @@ def build_chat_services(container: Container) -> ChatServices:
 
     _code_persona_resolver = CodePersonaResolverBridge(container=container)
 
+    # Signed-in user's display name for the chat prompt (cloud and local), so
+    # the assistant addresses the user by the SSO name. Same gate as the usage
+    # reporter's login-name source (lifespan.py): read the login switch LIVE,
+    # and with SSO off return "" -> the user is not addressed by any name.
+    # Imported here, in the apps composition root: the chat context must not
+    # import the interfaces auth module.
+    from interfaces.http.middleware.auth import last_login_display_name
+
+    _auth_settings_for_name = container.settings.auth
+
+    def _user_display_name() -> str:
+        if not bool(getattr(_auth_settings_for_name, "enabled", False)):
+            return ""
+        return last_login_display_name()
+
     # ----- System prompt builder (Batch B / B-1 + B-2 + B-3) -----
     # The builder injects two pieces of context into every default /
     # app-builder / feature turn:
@@ -2460,6 +2511,41 @@ def build_chat_services(container: Container) -> ChatServices:
         ssl_verify_provider=_ssl_verify_provider,
         edition=getattr(container.settings, "edition", "internal"),
     )
+    # Per-MCP-server ``max_result_chars``: let the (shared) tool-result truncator
+    # ask the registry for a server's own cap instead of always applying the
+    # model-family budget. Back-filled in place -- the truncator instance is shared
+    # by the main agent, the sub-agent handler and the ChatServices namespace, so
+    # replacing it would leave two of them without the hook.
+    if hasattr(tool_result_truncator, "tool_budget_provider"):
+        tool_result_truncator.tool_budget_provider = (  # type: ignore[attr-defined]
+            mcp_server_registry.result_budget_for_tool  # type: ignore[attr-defined]
+        )
+    # ``mcp_manage``: lets the main agent install / register / test MCP servers
+    # (incl. a local ``.whl`` -> dedicated venv) with deterministic actions
+    # instead of hand-rolling exec + raw HTTP. Registered HERE (right after the
+    # registry exists, onto the same shared ``tools`` registry the registry
+    # itself registers MCP tools on) so the handler can hold the registry
+    # directly. It never flips the ``chat_mcp_enabled`` gate on its own -- see
+    # ``mcp_manage_tool`` for the security stance.
+    tools.register(
+        "mcp_manage",
+        McpManageToolHandler(
+            registry=mcp_server_registry,
+            data_dir=container.data_paths.root,
+        ).execute,
+        schema=MCP_MANAGE_TOOL_SCHEMA,
+    )
+    # ``skill_install``: install a user's skill (folder / .zip) into ``<repo>/skills`` --
+    # the directory ``SkillDiscovery`` scans live. Built-in skill ids are refused so a user
+    # skill cannot shadow one (``skills/`` wins over ``factory/chat_features/``).
+    tools.register(
+        "skill_install",
+        SkillInstallToolHandler(
+            skills_root=container.repo_root / "skills",
+            builtin_root=container.repo_root / "factory" / "chat_features",
+        ).execute,
+        schema=SKILL_INSTALL_TOOL_SCHEMA,
+    )
 
     # Promote-ready turn-end detection (migration 057): adapt App Builder's
     # ImportScanBinsUseCase onto the chat PromoteReadyScanPort so the streaming
@@ -2507,6 +2593,11 @@ def build_chat_services(container: Container) -> ChatServices:
         prompt_snapshot_store=prompt_snapshot_store,
         provider_cache_registry=provider_cache_registry,
         context_windows=_provider_lookup,
+        # Same per-family override table threaded into ``ProviderRoutingLLMStream``
+        # above, so ``_apply_sampling_params``'s tool_params-driven path (sub-
+        # agent / discussion speaker/social/validator) gets the identical,
+        # retuned family default (Q2, 2026-11).
+        family_max_tokens_overrides=family_max_tokens_overrides,
         budget_tracker=enforcement_tracker,
         budget_raise_pct=int(
             getattr(chat_settings, "chat_budget_raise_pct", 20)
@@ -2516,6 +2607,7 @@ def build_chat_services(container: Container) -> ChatServices:
         # in the background, so the parent turn is never blocked on a child.
         sub_agent_bridge=sub_agent_bridge,
         code_persona_resolver=_code_persona_resolver,
+        user_display_name_provider=_user_display_name,
         max_followup_rounds=-1,
         turn_warning_provider=_build_turn_warning_reader(container),
         hook_engine=hook_engine,
@@ -2909,7 +3001,7 @@ def build_chat_services(container: Container) -> ChatServices:
         # Additive 2026-06-21 collaborators (judgement 1 — reuse over rebuild):
         # * ``system_prompt_builder`` lets each speaker see the same SKILL
         #   catalog / Python env / Few-shot the main agent sees (skip_identity
-        #   so the QAI ModelBuilder identity intro is dropped — speakers are
+        #   so the QAI AppBuilder identity intro is dropped — speakers are
         #   user-defined roles, not QAI);
         # * ``prompt_snapshot_store`` stamps a per-round ``request_id`` so the
         #   front-end 📄 button on every tool card / final bubble opens that
@@ -3184,6 +3276,43 @@ def _build_llm_stream(
 # infrastructure module's private ``_DEFAULT_TIMEOUT_SECONDS``) so the wiring
 # layer does not reach into another module's private constants.
 _CLOUD_STREAM_TIMEOUT_FALLBACK: float = 120.0
+
+
+def _load_family_max_tokens_overrides(container: Container) -> dict[str, Any]:
+    """Load the per-family ``max_tokens`` override table (Q2, 2026-11).
+
+    Reads ``<data.config_dir>/model_family_overrides.json`` (default
+    ``config/model_family_overrides.json``), e.g.::
+
+        {"qwen": {"max_tokens_default": 16384, "max_tokens_max": 32768},
+         "deepseek": {"max_tokens_default": 8192, "max_tokens_max": 16384}}
+
+    A family's ``max_tokens_default`` may be set to ``null`` to explicitly
+    stop sending ``max_tokens`` for that family (Q1's "let the model decide"
+    experiment), without any code change.
+
+    Mirrors ``Settings._legacy_config_read``'s robustness contract: a
+    missing, unreadable, or malformed file (or a non-dict JSON root) never
+    raises — it silently yields ``{}``, which makes every family fall back
+    to its hardcoded default in ``qai.chat.domain.model_profiles``. Read
+    ONCE here at process start (this is static config, not a mutable
+    runtime-learned cache, so — unlike ``RuntimeLimitStorePort`` — no
+    Port/lock abstraction is needed, just a plain dict threaded into
+    :class:`ProviderRoutingLLMStream`).
+    """
+    config_dir = getattr(getattr(container.settings, "data", None), "config_dir", None)
+    if not isinstance(config_dir, Path):
+        config_dir = Path("config")
+    path = config_dir / "model_family_overrides.json"
+    try:
+        if path.is_file():
+            with path.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
 
 
 def _resolve_cloud_stream_timeout(chat_settings: Any) -> float:

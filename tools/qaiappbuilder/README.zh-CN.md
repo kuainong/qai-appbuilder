@@ -374,7 +374,7 @@ bash start.sh
 
 | Windows | Linux  | 作用 |
 |------|------|------|
-| `Setup.bat` | `setup.sh` | **唯一安装入口。** Windows：下载 `uv`、安装 Python 3.13（默认 ARM64；`--arch x64` 可装 x64 版）、在 `%LOCALAPPDATA%\QAIModelBuilder\envs\.venv_arm64_313`（或 `.venv_x64_313`）建 venv、安装运行时依赖、初始化 `data/`，并安装 WebView2。按需组件（默认不装）：QAIRT SDK / VS 2022（`--builder`）、TTS 数据（`--voice-models`）、PortableGit（`--git`）、Node+pnpm（`--frontend`），`--full` 一次启用全部；其它参数 `--arch arm64|x64`、`--dev`、`--desktop`、`--no-pause`。Linux：建 `envs/venv`（Python 3.12），安装 QAIRT SDK 与依赖，初始化 `data/`；默认跳过前端安装/构建，传 `--frontend` 可自动搭建项目本地 Node/pnpm（`scripts/setup/node_bootstrap.sh`）并一并构建。 |
+| `Setup.bat` | `setup.sh` | **唯一安装入口。** Windows：下载 `uv`、安装 Python 3.13（默认 ARM64；`--arch x64` 可装 x64 版）、在项目目录下的 `envs\.venv_arm64_313`（或 `.venv_x64_313`）建 venv、安装运行时依赖、初始化 `data/`，并安装 WebView2。按需组件（默认不装）：QAIRT SDK / VS 2022（`--builder`）、TTS 数据（`--voice-models`）、PortableGit（`--git`）、Node+pnpm（`--frontend`），`--full` 一次启用全部；其它参数 `--arch arm64|x64`、`--dev`、`--desktop`、`--no-pause`。Linux：建 `envs/venv`（Python 3.12），安装 QAIRT SDK 与依赖，初始化 `data/`；默认跳过前端安装/构建，传 `--frontend` 可自动搭建项目本地 Node/pnpm（`scripts/setup/node_bootstrap.sh`）并一并构建。 |
 | `Start.bat` | `start.sh` | 启动服务（受监管）。端口**不硬编码**——探测回退列表，把真实 URL 写入 `data/runtime/server.endpoint.json`。Windows 自动开浏览器并支持 `--reload` 热重载；Linux 下用 `--port N` 覆盖端口，`Ctrl+C` 停止。 |
 | `Build.bat` | `build.sh` | 把 Vue 3 SPA 构建到 `frontend/dist/`（pnpm）。两边都支持 `--full`（typecheck+lint+test）、`--install`、`--clean`；`build.sh` 会自己搭建项目本地 Node.js/pnpm（`scripts/setup/node_bootstrap.sh`），`--desktop` 会被忽略（Tauri 仅 Windows 支持）。 |
 | `Console.bat` | *(无独立脚本，用 `source envs/venv/bin/activate`)* | 打开已激活宿主架构 venv 的交互式 shell。 |
@@ -506,7 +506,6 @@ Skill 是插件扩展机制，分为两类，设计上彼此隔离：
 | `file-manager` | 文件系统操作 |
 | `weather` | 中国城市天气查询 |
 | `read-arxiv-paper` | 阅读并摘要 arXiv 论文 |
-| `email-163-com` | 163 邮箱收发 |
 
 ### 使用方式
 
@@ -549,7 +548,7 @@ use_for: 适用场景描述
 | **操作系统** | Ubuntu 22.04 / 24.04（x86_64 或 aarch64，如 QCS8300 等骁龙 IoT 板卡） |
 | **处理器**（HTP/NPU 推理） | aarch64 上的 Qualcomm HTP，需 `qcom-fastrpc1` 包提供 `libcdsprpc.so`（`setup.sh` 会检测并给出安装指引；若已安装但缺 unversioned symlink，`setup.sh` 会自动创建） |
 | **Python** | 系统需预先安装 3.12（`sudo apt install python3.12 python3.12-venv`）；aarch64 额外需 `python3.12-dev`（编译 onnxsim 用） |
-| **Node.js / pnpm** | Linux 下不需要——`setup.sh --frontend` / `build.sh` 会自动搭建项目本地 Node 22 + pnpm 11.9.0（`scripts/setup/node_bootstrap.sh`，完全落在 `envs/` 下） |
+| **Node.js / pnpm** | Linux 下不需要——发布包已自带预编译的 `frontend/dist`；只有它缺失时，`setup.sh` / `build.sh` 才会搭建项目本地 Node 22 + pnpm 11.9.0（`scripts/setup/node_bootstrap.sh`，完全落在 `envs/` 下）。`setup.sh --frontend` 强制重新编译，`--no-frontend` 跳过。Linux 包在 Windows 上用 `installer\package_linux.ps1` 打包 |
 | **编译工具**（仅 aarch64） | `cmake` + `build-essential`（C++ 编译器），用于源码编译 onnxsim==0.4.36（该版本无 aarch64 预编译 wheel） |
 | **QAIRT SDK** | 由 `setup.sh` 自动下载安装到 `~/qairt/<version>`（或 `$QAIRT_SDK_ROOT`） |
 

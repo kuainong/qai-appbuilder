@@ -78,9 +78,21 @@ def make_lifespan(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: "FastAPI") -> AsyncIterator[None]:
+        _log_cfg = container.settings.logging
         configure_logging(
-            level=container.settings.logging.level,  # type: ignore[arg-type]
-            fmt=_resolve_fmt(container.settings.logging.fmt),
+            level=_log_cfg.level,  # type: ignore[arg-type]
+            fmt=_resolve_fmt(_log_cfg.fmt),
+            # data/logs/backend.log: kept after the console window / desktop shell is closed.
+            file_path=(
+                container.data_paths.root / "logs" / "backend.log"
+                if _log_cfg.file_enabled
+                else None
+            ),
+            file_max_bytes=_log_cfg.file_max_mb * 1024 * 1024,
+            file_backup_count=_log_cfg.file_backup_count,
+            file_fmt=_log_cfg.file_fmt,  # type: ignore[arg-type]
+            # e.g. the aria2c progress poll (2 lines/s during a download)
+            mute_http_urls=_log_cfg.mute_http_urls,
         )
         _log.info(
             "lifespan.starting",
@@ -888,6 +900,25 @@ def make_lifespan(
                 exc_info=True,
             )
 
+        # Token counting backend warm-up (tiktoken / pure-Python BPE / len//2).
+        # On Windows ARM64 there is no tiktoken wheel, so exact counting needs the
+        # cl100k_base vocabulary in ``vendor/tiktoken``; fetch it once from OpenAI's
+        # official URL (SHA-256 verified) here, off the request path and in a worker
+        # thread, then log which backend is in effect. Failure just leaves the
+        # ``len//2`` estimate in place; it is retried on the next start.
+        try:
+            from qai.chat.application._token_estimate_helpers import (  # noqa: PLC0415
+                warm_token_backend,
+            )
+
+            async def _warm_token_backend() -> None:
+                backend = await asyncio.to_thread(warm_token_backend)
+                _log.info("lifespan.token_backend_ready", token_backend=backend)
+
+            asyncio.create_task(_warm_token_backend(), name="token-backend-warmup")
+        except Exception:  # noqa: BLE001 — spawn must never abort startup
+            _log.warning("lifespan.token_backend_warmup_spawn_failed", exc_info=True)
+
         try:
             # Write the runtime endpoint file (single source of truth for
             # "where is the API now") just before yielding control to
@@ -1260,6 +1291,15 @@ def make_lifespan(
                     _log.warning(
                         "lifespan.browser_manager_close_failed", exc_info=True
                     )
+            # Model-conversion environment installer: kill its child process tree
+            # (a multi-GB download must not outlive the server). Best-effort.
+            _builder_env = getattr(container, "builder_env_service", None)
+            if _builder_env is not None and hasattr(_builder_env, "aclose"):
+                try:
+                    await _builder_env.aclose()
+                    _log.info("lifespan.builder_env_closed")
+                except Exception:  # noqa: BLE001
+                    _log.warning("lifespan.builder_env_close_failed", exc_info=True)
             # 9-L4 — cancel App Builder background tasks (the voice-input
             # warm-up spawned at startup + any in-flight benchmark drives)
             # so fire-and-forget coroutines are not orphaned on shutdown.
@@ -2593,8 +2633,15 @@ def _spawn_voice_warmup(container: Container) -> None:
     no-op (``skipped``). The heavy ``qai_appbuilder`` / NPU import happens
     in the worker subprocess, so a host without the SDK / NPU degrades
     gracefully (no crash, no eager import here).
+
+    Disabled by ``settings.app_builder.voice_warmup_enabled = False``: the
+    warm-load may download the model weights, which hermetic runs (e2e)
+    must not do.
     """
     try:
+        if not container.settings.app_builder.voice_warmup_enabled:
+            _log.info("lifespan.voice_warmup_disabled_by_setting")
+            return
         _ab = getattr(container, "app_builder", None)
         _preload_uc = (
             getattr(_ab, "preload_voice_input_use_case", None) if _ab else None

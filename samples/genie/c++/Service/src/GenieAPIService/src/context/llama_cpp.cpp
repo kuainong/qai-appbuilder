@@ -16,7 +16,11 @@
 #include "log.h"
 #include "utils.h"
 #include "llama_speculative_config.h"
+#include "llama_placement.h"
+#include "degenerate_repeat_guard.h"
+#include "think_budget_floor.h"
 #include "watermark_provider_host.h"
+#include "llama_watermark_sampler.h"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -25,122 +29,297 @@
 #include <cctype>
 #include <thread>
 #include <chrono>
+#include <atomic>
+#include <cstddef>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 返回自 epoch 以来的毫秒数（用于 prefill/生成速率等性能日志的时间戳计算）
-// ─────────────────────────────────────────────────────────────────────────────
+static std::atomic<bool> g_llama_prefix_cache_enabled{true};
+static std::atomic<int> g_llama_prefix_head_checkpoints{2};
+static std::atomic<bool> g_llama_prefix_head_checkpoints_explicit{false};
+static std::atomic<bool> g_degenerate_repeat_guard_enabled{true};
+static std::atomic<int> g_degenerate_repeat_guard_max_period{128};
+static std::atomic<int> g_degenerate_repeat_guard_min_span_bytes{256};
+static std::mutex g_llama_backend_mutex;
+static std::atomic<int> g_llama_backend_refs{0};
+
+#if defined(_WIN32)
+static std::wstring ModuleDirectory(HMODULE module)
+{
+    std::wstring buffer(MAX_PATH * 2, L'\0');
+    const DWORD length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size())
+    {
+        return {};
+    }
+    buffer.resize(length);
+    return fs::path(buffer).parent_path().wstring();
+}
+
+static std::string WideToUtf8(const std::wstring &wide)
+{
+    if (wide.empty())
+    {
+        return {};
+    }
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+    {
+        return {};
+    }
+    std::string utf8(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                        utf8.data(), size, nullptr, nullptr);
+    return utf8;
+}
+
+static std::wstring TrimTrailingSeparators(std::wstring path)
+{
+    while (!path.empty() && (path.back() == L'\\' || path.back() == L'/'))
+    {
+        path.pop_back();
+    }
+    return path;
+}
+
+static bool PathListContains(const std::wstring &list, const std::wstring &dir)
+{
+    const std::wstring target = TrimTrailingSeparators(dir);
+    size_t start = 0;
+    while (start <= list.size())
+    {
+        size_t end = list.find(L';', start);
+        if (end == std::wstring::npos)
+        {
+            end = list.size();
+        }
+        const std::wstring segment = TrimTrailingSeparators(list.substr(start, end - start));
+        if (!segment.empty() &&
+            CompareStringOrdinal(segment.c_str(), -1, target.c_str(), -1, TRUE) == CSTR_EQUAL)
+        {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+#endif
+
+static void LogHexagonError(const char *what) noexcept
+{
+    try
+    {
+        My_Log{My_Log::Level::kWarning} << "[Hexagon] environment/device probe failed: " << what << std::endl;
+    }
+    catch (...)
+    {
+    }
+}
+
+static bool PrepareHexagonEnvironment()
+{
+    static std::once_flag once;
+    static bool dll_found = false;
+#if defined(_WIN32)
+    std::call_once(once, []()
+    {
+        try
+        {
+            std::vector<std::wstring> candidates;
+            if (HMODULE loaded = GetModuleHandleW(L"ggml-hexagon.dll"))
+            {
+                candidates.push_back(ModuleDirectory(loaded));
+            }
+            candidates.push_back(ModuleDirectory(nullptr));
+            {
+                std::error_code cwd_ec;
+                const fs::path cwd = fs::current_path(cwd_ec);
+                if (!cwd_ec)
+                {
+                    candidates.push_back(cwd.wstring());
+                }
+            }
+
+            std::wstring dir;
+            for (const auto &candidate: candidates)
+            {
+                std::error_code ec;
+                if (!candidate.empty() && fs::exists(fs::path(candidate) / L"ggml-hexagon.dll", ec))
+                {
+                    dir = candidate;
+                    break;
+                }
+            }
+            if (!dir.empty())
+            {
+                dll_found = true;
+
+                std::wstring current;
+                const DWORD needed = GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH", nullptr, 0);
+                if (needed > 1)
+                {
+                    current.resize(needed);
+                    const DWORD copied = GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH", current.data(), needed);
+                    current.resize(copied);
+                }
+                if (PathListContains(current, dir))
+                {
+                    My_Log{} << "[Hexagon] ADSP_LIBRARY_PATH already contains " << WideToUtf8(dir) << "\n";
+                }
+                else
+                {
+                    std::wstring value = current;
+                    if (!value.empty() && value.back() != L';')
+                    {
+                        value += L';';
+                    }
+                    value += dir;
+                    _wputenv_s(L"ADSP_LIBRARY_PATH", value.c_str());
+                    My_Log{} << "[Hexagon] ADSP_LIBRARY_PATH=" << WideToUtf8(value) << "\n";
+                }
+            }
+        }
+        catch (const std::exception &e)
+        {
+            LogHexagonError(e.what());
+        }
+        catch (...)
+        {
+            LogHexagonError("unknown error");
+        }
+    });
+#else
+    (void) once;
+#endif
+    return dll_found;
+}
+
+void EnsureGgmlBackendsLoaded()
+{
+    static std::once_flag once;
+    std::call_once(once, []()
+    {
+        PrepareHexagonEnvironment();
+        ggml_backend_load_all();
+    });
+}
+
+bool LlamaCppHasHtpDevice()
+{
+    static std::once_flag once;
+    static bool has_htp = false;
+    std::call_once(once, []()
+    {
+        try
+        {
+            const bool dll_found = PrepareHexagonEnvironment();
+            EnsureGgmlBackendsLoaded();
+
+            std::string registered;
+            const size_t count = ggml_backend_dev_count();
+            for (size_t i = 0; i < count; ++i)
+            {
+                const char *name = ggml_backend_dev_name(ggml_backend_dev_get(i));
+                registered += std::string(registered.empty() ? "" : ", ") + (name ? name : "?");
+            }
+
+            ggml_backend_dev_t htp = ggml_backend_dev_by_name("HTP0");
+            has_htp = htp != nullptr;
+            if (has_htp)
+            {
+                const char *desc = ggml_backend_dev_description(htp);
+                My_Log{} << "[Hexagon] HTP0 available (" << (desc ? desc : "") << "); ggml devices: "
+                         << registered << "\n";
+            }
+            else if (!dll_found)
+            {
+                My_Log{My_Log::Level::kWarning}
+                    << "[Hexagon] HTP0 unavailable: ggml-hexagon.dll not found in the host exe directory or the current directory; ggml devices: "
+                    << registered << std::endl;
+            }
+            else
+            {
+                My_Log{My_Log::Level::kWarning}
+                    << "[Hexagon] HTP0 unavailable: ggml-hexagon.dll was found but registered no HTP0 device "
+                       "(check NPU driver, htp skel/.cat next to the dll, test signing); ggml devices: "
+                    << registered << std::endl;
+            }
+        }
+        catch (const std::exception &e)
+        {
+            LogHexagonError(e.what());
+        }
+        catch (...)
+        {
+            LogHexagonError("unknown error");
+        }
+    });
+    return has_htp;
+}
+
 static inline int64_t now_ms()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Watermark sampling-chain adapter
-// Implements llama_sampler_i and forwards to the plugin VTable token hooks.
-// Inserted at the absolute front of the chain once during Impl construction.
-// ─────────────────────────────────────────────────────────────────────────────
-namespace {
+class LlamaBackendRef
+{
+public:
+    LlamaBackendRef() = default;
 
-struct WatermarkSamplerData {
-    const GenieWatermarkProviderVTable* vtable;
-    GenieWatermarkTokenHook*             hook;
-    uint32_t                             n_vocab; // stored for clone()
-    uint64_t                             seed;    // stored for clone()
+    LlamaBackendRef(const LlamaBackendRef &) = delete;
+
+    LlamaBackendRef &operator=(const LlamaBackendRef &) = delete;
+
+    void Acquire()
+    {
+        std::lock_guard<std::mutex> lk(g_llama_backend_mutex);
+        if (!acquired_)
+        {
+            if (g_llama_backend_refs.fetch_add(1) == 0)
+            {
+                llama_backend_init();
+            }
+            acquired_ = true;
+        }
+    }
+
+    ~LlamaBackendRef()
+    {
+        if (!acquired_)
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(g_llama_backend_mutex);
+        if (g_llama_backend_refs.fetch_sub(1) == 1)
+        {
+            llama_backend_free();
+        }
+    }
+
+private:
+    bool acquired_{false};
 };
-
-static const char* wm_name(const llama_sampler * /*smpl*/)
-{
-    return "genie_watermark";
-}
-
-static void wm_accept(llama_sampler * smpl, llama_token token)
-{
-    auto* d = static_cast<WatermarkSamplerData*>(smpl->ctx);
-    d->vtable->token_hook_accept(d->hook, static_cast<int32_t>(token));
-}
-
-static void wm_apply(llama_sampler * smpl, llama_token_data_array * cur_p)
-{
-    if (cur_p->size == 0) { return; }
-    auto* d = static_cast<WatermarkSamplerData*>(smpl->ctx);
-    const size_t n = cur_p->size;
-    std::vector<int32_t> ids(n);
-    std::vector<float>   logits(n);
-    for (size_t i = 0; i < n; ++i) {
-        ids[i]    = static_cast<int32_t>(cur_p->data[i].id);
-        logits[i] = cur_p->data[i].logit;
-    }
-    d->vtable->token_hook_apply(d->hook, logits.data(), ids.data(), static_cast<int32_t>(n));
-    for (size_t i = 0; i < n; ++i) {
-        cur_p->data[i].logit = logits[i];
-    }
-    cur_p->sorted = false;
-}
-
-static llama_sampler * wm_clone(const llama_sampler * smpl);
-static void wm_reset(llama_sampler * smpl);
-static void wm_free(llama_sampler * smpl);
-
-static llama_sampler_i kWatermarkSamplerIface = {
-    wm_name,   // name
-    wm_accept, // accept
-    wm_apply,  // apply
-    wm_reset,  // reset
-    wm_clone,  // clone
-    wm_free,   // free
-    nullptr,   // backend_init
-    nullptr,   // backend_accept
-    nullptr,   // backend_apply
-    nullptr,   // backend_set_input
-};
-
-static llama_sampler * wm_clone(const llama_sampler * smpl)
-{
-    // Speculative-decoding: create a fresh hook from stored n_vocab/seed rather
-    // than copying live watermark state, so each "what-if" branch starts clean.
-    const auto* d = static_cast<const WatermarkSamplerData*>(smpl->ctx);
-    auto* new_data = new WatermarkSamplerData{
-        d->vtable,
-        d->vtable->token_hook_create(d->n_vocab, d->seed),
-        d->n_vocab,
-        d->seed
-    };
-    return llama_sampler_init(&kWatermarkSamplerIface, static_cast<llama_sampler_context_t>(new_data));
-}
-
-static void wm_reset(llama_sampler * smpl)
-{
-    auto* d = static_cast<WatermarkSamplerData*>(smpl->ctx);
-    d->vtable->token_hook_reset(d->hook);
-}
-
-static void wm_free(llama_sampler * smpl)
-{
-    auto* d = static_cast<WatermarkSamplerData*>(smpl->ctx);
-    if (d) {
-        d->vtable->token_hook_free(d->hook);
-        delete d;
-    }
-}
-
-static llama_sampler* create_watermark_sampler(const GenieWatermarkProviderVTable* vtable,
-                                               GenieWatermarkTokenHook*             hook,
-                                               uint32_t                             n_vocab,
-                                               uint64_t                             seed)
-{
-    auto* d = new WatermarkSamplerData{vtable, hook, n_vocab, seed};
-    return llama_sampler_init(&kWatermarkSamplerIface, static_cast<llama_sampler_context_t>(d));
-}
-
-} // namespace
 
 class LLAMACppBuilder::Impl
 {
 public:
-    explicit Impl(common_params &&params) : params_{std::move(params)}
+    explicit Impl(common_params &&params, llama_flash_attn_type draft_flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO)
+            : params_{std::move(params)}, draft_flash_attn_{draft_flash_attn}
     {
         params_.warmup = false;
 
@@ -158,19 +337,34 @@ public:
 
         RegisterLogAdapter();
 
-        llama_backend_init();
+        backend_ref_.Acquire();
         llama_numa_init(params_.numa);
 
+        const auto main_init_start = std::chrono::steady_clock::now();
         llama_init = common_init_from_params(params_);
+        My_Log{} << "[LLAMACpp][timing] stage=main_model_init ms="
+                 << std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - main_init_start).count() << "\n";
         llama_model *model = llama_init->model();
         llama_context *ctx = llama_init->context();
 
         if (model == nullptr)
         {
-            throw std::runtime_error("unable to load model");
+            throw TargetWeightsLoadError("unable to load model");
+        }
+
+        if (ctx == nullptr)
+        {
+            throw std::runtime_error("unable to create llama context for model");
         }
 
         vocab = llama_model_get_vocab(model);
+
+        const auto harmony_start_tokens = common_tokenize(ctx, "<|start|>", false, true);
+        if (harmony_start_tokens.size() == 1)
+        {
+            harmony_start_token_ = harmony_start_tokens[0];
+        }
 
         smpl = llama_init->sampler(0);
         if (!smpl)
@@ -178,8 +372,6 @@ public:
             throw std::runtime_error("failed to initialize sampling subsystem");
         }
 
-        // Insert watermark adapter at the absolute front of the sampling chain (once, at construction).
-        // When GENIE_WATERMARK_ENABLE is unset / plugin absent, HasTokenHook() is false → zero overhead.
         if (WatermarkProviderHost::Instance().HasTokenHook())
         {
             const GenieWatermarkProviderVTable* vt = WatermarkProviderHost::Instance().GetVTable();
@@ -209,7 +401,6 @@ public:
             }
         }
 
-        // 线程池创建与绑定，对齐 completion.cpp:163-202
         auto *cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!cpu_dev)
         {
@@ -244,7 +435,6 @@ public:
 
         llama_attach_threadpool(ctx, threadpool, threadpool_batch);
 
-        // 重置性能计数器，从这里开始测量（对齐 completion.cpp:161）
         llama_perf_context_reset(ctx);
 
         if (!llama_model_has_encoder(model))
@@ -252,13 +442,20 @@ public:
             GGML_ASSERT(!llama_vocab_get_add_eos(vocab));
         }
 
-        // 仅当模型声明了 draft_model 字段（params_.speculative.draft.mparams.path 非空，由外层
-        // LLAMACppBuilder 构造函数注入）时才激活投机解码；未声明的模型完全跳过本块。
         is_speculative_ = !params_.speculative.draft.mparams.path.empty();
         if (is_speculative_)
         {
             common_params params_dft = common_base_params_to_speculative(params_);
+
+            params_dft.flash_attn_type = draft_flash_attn_;
+            My_Log{} << "[LLAMACpp] draft flash_attn: "
+                     << llama_flash_attn_type_name(params_dft.flash_attn_type)
+                     << " (target: " << llama_flash_attn_type_name(params_.flash_attn_type) << ")\n";
+            const auto draft_init_start = std::chrono::steady_clock::now();
             draft_init_ = common_speculative_init_from_params(params_dft, model, ctx);
+            My_Log{} << "[LLAMACpp][timing] stage=draft_model_init ms="
+                     << std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - draft_init_start).count() << "\n";
             if (!draft_init_ || !draft_init_->model() || !draft_init_->context())
             {
                 throw std::runtime_error("unable to load draft model for speculative decoding");
@@ -267,7 +464,11 @@ public:
             params_.speculative.draft.ctx_tgt = ctx;
             params_.speculative.draft.ctx_dft = draft_init_->context();
 
+            const auto speculative_state_start = std::chrono::steady_clock::now();
             spec_.reset(common_speculative_init(params_.speculative, /*n_seq=*/1));
+            My_Log{} << "[LLAMACpp][timing] stage=speculative_state_init ms="
+                     << std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - speculative_state_start).count() << "\n";
             if (!spec_)
             {
                 throw std::runtime_error("failed to initialize speculative decoding state");
@@ -278,17 +479,65 @@ public:
                      << ", n_max=" << params_.speculative.draft.n_max
                      << ", p_min=" << params_.speculative.draft.p_min
                      << ", n_gpu_layers=" << params_.speculative.draft.n_gpu_layers << "\n";
+
+            const auto reserve_start = std::chrono::steady_clock::now();
+            ReserveWorstCaseGraph(ctx);
+            My_Log{} << "[LLAMACpp][timing] stage=reserve_worst_case_graph ms="
+                     << std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - reserve_start).count() << "\n";
         }
+    }
+
+    void ReserveWorstCaseGraph(llama_context *ctx)
+    {
+        auto log_gpu_memory = [](const char *phase)
+        {
+            ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (!gpu)
+            {
+                My_Log{} << "[LLAMACpp][memory] phase=" << phase << " gpu=unavailable\n";
+                return;
+            }
+            size_t free = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(gpu, &free, &total);
+            My_Log{} << "[LLAMACpp][memory] phase=" << phase
+                     << " free_bytes=" << free << " total_bytes=" << total << "\n";
+        };
+        log_gpu_memory("reserve_before");
+        llama_token warmup_tok = llama_vocab_bos(vocab);
+        if (warmup_tok == LLAMA_TOKEN_NULL)
+        {
+            warmup_tok = llama_vocab_eos(vocab);
+        }
+        if (warmup_tok == LLAMA_TOKEN_NULL)
+        {
+            My_Log{My_Log::Level::kWarning}
+                    << "[LLAMACpp] worst-case graph reserve skipped: vocab has neither BOS nor EOS\n";
+            return;
+        }
+
+        My_Log{} << "[LLAMACpp] worst-case graph reserve: warmup decode\n";
+        const int rc = llama_decode(ctx, llama_batch_get_one(&warmup_tok, 1));
+        llama_memory_clear(llama_get_memory(ctx), false);
+        llama_perf_context_reset(ctx);
+        if (rc != 0)
+        {
+            throw std::runtime_error("worst-case graph reserve failed: llama_decode returned " +
+                                     std::to_string(rc));
+        }
+        My_Log{} << "[LLAMACpp] worst-case graph reserve: done\n";
+        log_gpu_memory("reserve_after");
     }
 
     bool Query(const std::string &prompt,
                const std::function<bool(std::string &)> &callback,
                const std::function<bool()> &prefill_heartbeat,
-               const char *query_type, bool is_aux_inference)
+               const char *query_type, bool is_aux_inference,
+               const std::atomic<uint64_t> &stop_epoch, uint64_t entry_epoch)
     {
         auto t_query_start = std::chrono::steady_clock::now();
 
-        // 截取 prompt 前 100 字符作为标识（安全检查 prompt 以 "You are a security classifier" 开头）
         std::string prompt_prefix = prompt.substr(0, std::min(prompt.size(), size_t(100)));
         for (auto &c : prompt_prefix) if (c == '\n') c = ' ';
 
@@ -297,18 +546,46 @@ public:
                  << " | prompt_prefix=\"" << prompt_prefix << "\""
                  << " @" << My_Log::GetTimeString() << "\n";
 
+        if (!is_aux_inference)
+        {
+            const auto &sampling_params = params_.sampling;
+            std::string draft_fields;
+            if (is_speculative_)
+            {
+                draft_fields = " | draft_n_max=" + std::to_string(params_.speculative.draft.n_max)
+                             + " | draft_p_min=" + std::to_string(params_.speculative.draft.p_min);
+            }
+            My_Log{} << "[LLAMACpp] " << query_type << " Sampler"
+                     << " | temp=" << sampling_params.temp
+                     << " | top_k=" << sampling_params.top_k
+                     << " | top_p=" << sampling_params.top_p
+                     << " | min_p=" << sampling_params.min_p
+                     << " | penalty_repeat=" << sampling_params.penalty_repeat
+                     << " | penalty_last_n=" << sampling_params.penalty_last_n
+                     << " | seed=" << sampling_params.seed
+                     << " | speculative=" << (is_speculative_ ? 1 : 0)
+                     << draft_fields << "\n";
+        }
+
         {
             std::lock_guard<std::mutex> lk(m);
             done = false;
         }
+        const auto is_stop_requested = [&stop_epoch, entry_epoch]()
+        {
+            return stop_epoch.load() != entry_epoch;
+        };
 
-        // Fix: 重置输出限制状态
         stopped_by_output_limit_ = false;
+        stopped_by_repeat_guard_ = false;
+        if (!is_aux_inference)
+        {
+            std::lock_guard<std::mutex> metrics_lock(trace_metrics_mutex_);
+            last_trace_metrics_ = nullptr;
+        }
         int n_generated = 0;
         bool should_stop = false;
 
-        // GenieAPIService 特有：每次 Query() 调用都要重置状态，因为同一个 Impl 实例要
-        // 串行处理多个独立请求（completion.cpp 是单进程单次运行，从不需要这个）。
         n_past = 0;
         n_consumed = 0;
         embd.clear();
@@ -318,29 +595,22 @@ public:
 
         llama_context *ctx = llama_init->context();
         llama_memory_t mem = llama_get_memory(ctx);
-        llama_memory_clear(mem, false);
+        llama_context *ctx_dft = (is_speculative_ && params_.speculative.draft.ctx_dft)
+                ? params_.speculative.draft.ctx_dft : nullptr;
+        const bool prefix_cache_on = g_llama_prefix_cache_enabled.load() && !is_aux_inference;
+        const bool had_prefix_cache = prefix_cache_valid_;
+        prefix_cache_valid_ = false;
 
-        // Fix: 投机解码场景下 draft context 的 KV cache 此前从未在这里被清空，跨请求残留
-        // 上一次请求末尾的位置（如 X=85），与本次全新请求从 0 开始的 token 位置冲突，触发
-        // "inconsistent sequence positions"/llama_decode(ctx_dft) failed rc=-1（M-RoPE 要求
-        // X <= Y）。target/draft 两个 context 必须在每次 Query 开头同步重置。
-        if (is_speculative_ && params_.speculative.draft.ctx_dft)
-        {
-            llama_memory_clear(llama_get_memory(params_.speculative.draft.ctx_dft), false);
-        }
-
-        // 重置性能计数器，确保每次 Query 的统计数据是独立的
         llama_perf_context_reset(ctx);
 
         const int n_ctx = llama_n_ctx(ctx);
 
-        // tokenize prompt，对齐 completion.cpp:318-320
         const bool add_bos = llama_vocab_get_add_bos(vocab) && !params_.use_jinja;
         embd_inp = common_tokenize(ctx, prompt, true, true);
 
         if (embd_inp.empty())
         {
-            // 对齐 completion.cpp:330-339：空 prompt 时退化为仅一个 BOS token，否则报错。
+
             if (add_bos)
             {
                 embd_inp.push_back(llama_vocab_bos(vocab));
@@ -358,7 +628,6 @@ public:
         My_Log{} << "[LLAMACpp] " << query_type
                  << " Tokenization done: " << embd_inp.size() << " tokens (add_bos=" << add_bos << ")\n";
 
-        // n_keep 是本次调用范围内的局部值，不写回 params_，对齐 completion.cpp:399-404
         int n_keep;
         if (params_.n_keep < 0 || params_.n_keep > (int) embd_inp.size())
         {
@@ -377,22 +646,19 @@ public:
         int total_prefill_tokens = 0;
         int total_decode_batches = 0;
         int64_t t_gen_start_ms = 0;
-        std::string generated_text_buf;  // 累积生成文本（用于日志）
-        // 投机解码可观测性：逐轮累计草稿 token 数与被接受 token 数，供 Query DONE 日志汇报
-        // 命中率证据（对齐本次交付测试方案要求的“接受计数 > 0”验收标准）；单模型路径下恒为 0。
+        std::string generated_text_buf;
         int64_t n_draft_proposed_total = 0;
         int64_t n_draft_accepted_total = 0;
+        std::vector<int64_t> draft_accept_hist;
+        int64_t spec_draft_ms = 0;
+        int64_t spec_verify_ms = 0;
+        int64_t spec_post_ms = 0;
+        int64_t spec_readback_ms = 0;
+        int64_t spec_rounds = 0;
 
-        // Prefill 阶段心跳计时：记录上次发送心跳的时间点
-        // 每隔 kPrefillHeartbeatIntervalMs 毫秒向客户端发送一次保活消息，
-        // 防止客户端或中间代理因 prefill 期间长时间无数据而超时断开连接。
         auto t_last_prefill_heartbeat = std::chrono::steady_clock::now();
-        constexpr int64_t kPrefillHeartbeatIntervalMs = 5000; // 每 5 秒发一次心跳
+        constexpr int64_t kPrefillHeartbeatIntervalMs = 5000;
 
-        // common_token_to_piece() emits text one token at a time, and a multi-byte UTF-8
-        // character can legitimately be split across two tokens. Buffer until the character is
-        // complete before forwarding to callback, otherwise a truncated tail reaches the SSE
-        // JSON encoder as invalid UTF-8 (garbled output, or an assertion in a debug-enabled build).
         Utf8StreamProcessor token_utf8_processor([&](std::string &complete_chars)
                                                   {
                                                       if (!callback(complete_chars))
@@ -401,26 +667,166 @@ public:
                                                       }
                                                   });
 
-        // 投机解码时 embd_inp 的最后一个 token 保留不预先 decode（作为首轮 id_last、略后一同与
-        // draft 批量一并验证），与现有单模型路径完全一致。
         const int effective_prompt_len = is_speculative_
                 ? std::max(0, (int) embd_inp.size() - 1)
                 : (int) embd_inp.size();
         bool switch_to_speculative = false;
         bool eog_hit = false;
 
-        // 共享的逐 token 输出管线：回调/停止序列检测/输出长度限制，单模型解码与投机
-        // 解码验证轮次产出的 token 共用同一套逻辑（D5）。返回 false 表示应停止生成
-        // （should_stop/eog_hit/输出长度限制均已通过外层捕获的引用置位）。
+        int n_reuse = 0;
+        if (prefix_cache_on && had_prefix_cache && effective_prompt_len > 1)
+        {
+            n_reuse = MatchPrefixCache(ctx, ctx_dft, effective_prompt_len - 1);
+        }
+        if (skip_checkpoint_save_ && n_reuse == 0)
+        {
+            prefix_cache_valid_ = had_prefix_cache;
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACpp] " << query_type
+                << " internal retry found no reusable checkpoint; abandoning it to keep the prefix cache\n";
+            std::lock_guard<std::mutex> lk(m);
+            done = true;
+            cv.notify_one();
+            return false;
+        }
+        if (n_reuse == 0)
+        {
+            prefix_ckpts_.clear();
+            prefix_cache_tokens_.clear();
+            llama_memory_clear(mem, false);
+            if (ctx_dft)
+            {
+                llama_memory_clear(llama_get_memory(ctx_dft), false);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < n_reuse; ++i)
+            {
+                common_sampler_accept(smpl, embd_inp[i], false);
+            }
+            n_past = n_reuse;
+            n_consumed = n_reuse;
+            prefix_cache_valid_ = true;
+        }
+        int ckpt_end = prefix_cache_on ? FindCheckpointPos(effective_prompt_len, n_reuse, 1) : -1;
+        if (prefix_cache_on) {
+            const bool harmony_prompt = harmony_start_token_ != LLAMA_TOKEN_NULL;
+            const std::vector<const char *> end_texts = harmony_prompt
+                    ? std::vector<const char *>{"<|end|>", "<|call|>"}
+                    : std::vector<const char *>{"<|im_end|>"};
+            std::vector<llama_token> end_tokens;
+            for (const char *end_text : end_texts) {
+                const auto end_token = common_tokenize(ctx, end_text, false, true);
+                if (end_token.size() == 1) {
+                    end_tokens.push_back(end_token[0]);
+                }
+            }
+            if (!end_tokens.empty()) {
+                const llama_token bos = llama_vocab_bos(vocab);
+                llama_token msg_start = LLAMA_TOKEN_NULL;
+                for (int i = 0; i < effective_prompt_len; ++i) {
+                    if (IsMessageStartToken(embd_inp[i], bos)) {
+                        msg_start = embd_inp[i];
+                        break;
+                    }
+                }
+                int last_msg_start = -1;
+                if (msg_start != LLAMA_TOKEN_NULL) {
+                    for (int i = 0; i < effective_prompt_len; ++i) {
+                        if (embd_inp[i] == msg_start)
+                            last_msg_start = i;
+                    }
+                }
+                int tail_start = -1;
+                for (int i = last_msg_start - 1; i >= 0; --i) {
+                    if (std::find(end_tokens.begin(), end_tokens.end(), embd_inp[i]) != end_tokens.end()) {
+                        tail_start = i + 1;
+                        break;
+                    }
+                }
+                const int min_tail_gap = harmony_prompt ? 0 : 1;
+                if (tail_start >= 0 && last_msg_start - tail_start > min_tail_gap)
+                    ckpt_end = tail_start;
+            }
+        }
+        std::vector<int> ckpt_points = prefix_cache_on
+                ? FindHeadCheckpointPos(effective_prompt_len, n_reuse, ckpt_end) : std::vector<int>{};
+        std::string head_str;
+        for (size_t i = 0; i < ckpt_points.size(); ++i)
+        {
+            head_str += (i ? "," : "") + std::to_string(ckpt_points[i]);
+        }
+        if (prefix_cache_on && harmony_start_token_ != LLAMA_TOKEN_NULL)
+        {
+            const int ckpt_prev = FindCheckpointPos(effective_prompt_len, n_reuse, 2);
+            if (ckpt_prev > n_reuse && ckpt_prev < ckpt_end &&
+                std::find(ckpt_points.begin(), ckpt_points.end(), ckpt_prev) == ckpt_points.end())
+            {
+                ckpt_points.push_back(ckpt_prev);
+            }
+        }
+        if (ckpt_end > n_reuse)
+        {
+            ckpt_points.push_back(ckpt_end);
+        }
+        if (skip_checkpoint_save_)
+        {
+            ckpt_points.clear();
+            My_Log{} << "[LLAMACpp] " << query_type << " checkpoint saving skipped for this internal retry\n";
+        }
+        My_Log{} << "[LLAMACpp] " << query_type
+                 << " Prefix cache: enabled=" << prefix_cache_on
+                 << " | reused_tokens=" << n_reuse
+                 << " | checkpoint_at=" << ckpt_end
+                 << " | head_checkpoints=" << head_str
+                 << " | prompt_tokens=" << embd_inp.size() << "\n";
+
+        bool think_in_progress = false;
+        int think_token_start = -1;
+        bool think_force_closing = false;
+        std::vector<llama_token> think_force_tokens;
+        const int ctx_left_for_output = std::max(1, n_ctx - (int) embd_inp.size());
+        const int max_output_tokens = max_length_ > 0 ? std::min(max_length_, ctx_left_for_output) : ctx_left_for_output;
+        int32_t think_budget_tokens = params_.sampling.reasoning_budget_tokens;
+        if (!is_aux_inference && think_time_budget_s_ > 0)
+        {
+            const double tg_rate = last_decode_tok_s_ > 0.0 ? last_decode_tok_s_ : 10.0;
+            int64_t budget = (int64_t) (tg_rate * think_time_budget_s_);
+            const int64_t ctx_left = (int64_t) n_ctx - (int64_t) embd_inp.size() - think_ctx_reserve_;
+            if (think_max_tokens_ > 0)
+            {
+                budget = std::min<int64_t>(budget, think_max_tokens_);
+            }
+            budget = std::max<int64_t>(budget, think_min_tokens_);
+
+            const int64_t pre_floor_budget = std::max<int64_t>(0, std::min(budget, ctx_left));
+            think_budget_tokens = think_budget_floor::ApplyThinkBudgetFloor(
+                budget, ctx_left, think_min_tokens_, think_force_min_floor_);
+            think_in_progress = true;
+            think_token_start = 0;
+            static const std::string kOpenThink = "<think>\n";
+            generated_text_buf += kOpenThink;
+            token_utf8_processor.processStream(kOpenThink.data(), kOpenThink.size());
+            My_Log{} << "[LLAMACpp] " << query_type << " adaptive think budget=" << think_budget_tokens
+                     << " (tg_rate=" << tg_rate << ", time_budget_s=" << think_time_budget_s_
+                     << ", ctx_left=" << ctx_left << ")\n";
+            if (think_force_min_floor_ && think_budget_tokens > pre_floor_budget)
+            {
+                My_Log{My_Log::Level::kInfo}
+                    << "[LLAMACpp] " << query_type
+                    << " forced-unblock think budget floor applied: would be clamped to "
+                    << pre_floor_budget << ", floored to " << think_budget_tokens
+                    << " (本轮由限流死锁兜底强制放行，给予最小保底思考预算)\n";
+            }
+        }
+
+        size_t last_piece_chars = 0;
         auto emit_generated_token = [&](llama_token id) -> bool
         {
             std::string token_str = common_token_to_piece(ctx, id, params_.special);
+            last_piece_chars = degenerate_repeat_guard::CountUtf8Chars(token_str);
 
-            // Qwen ChatML 对话轮次结束标记 <|im_end|>：部分 GGUF 量化转换未在词表元数据里把它标记
-            // 为 EOG token（llama_vocab_is_eog 判定为 false），导致它作为普通文本被生成并残留在
-            // 最终 content 字段里。在推入输出管线之前拦截该字面值，复用与 EOG 命中完全相同的
-            // eog_hit 分支结束生成，不新增并行输出路径（D5）。其它模型（gemma4/gpt-oss-20b 等）
-            // 词表不会产出恰好等于该字面值的 token，零影响。
             if (token_str == "<|im_end|>")
             {
                 eog_hit = true;
@@ -434,12 +840,44 @@ public:
                 return false;
             }
             n_generated++;
-            if (max_length_ > 0 && n_generated >= max_length_)
+            if (think_budget_tokens >= 0)
+            {
+                if (!think_in_progress)
+                {
+                    if (generated_text_buf.find("<think>") != std::string::npos)
+                    {
+                        think_in_progress = true;
+                        think_token_start = n_generated;
+                    }
+                }
+                else if (generated_text_buf.find("</think>") != std::string::npos)
+                {
+                    think_in_progress = false;
+                }
+                else if (!think_force_closing && n_generated - think_token_start >= think_budget_tokens)
+                {
+                    std::string force_text = params_.sampling.reasoning_budget_message;
+                    if (force_text.empty())
+                    {
+                        force_text = "\n\nConsidering the time constraints, I will give the final answer directly based on the analysis above.\n";
+                    }
+                    force_text += "</think>\n\n";
+                    think_force_tokens = common_tokenize(ctx, force_text, false, true);
+                    think_force_closing = !think_force_tokens.empty();
+                    think_in_progress = false;
+                    My_Log{My_Log::Level::kWarning}
+                        << "[LLAMACpp] " << query_type
+                        << " Reasoning budget (" << think_budget_tokens
+                        << " tokens) exceeded after " << n_generated
+                        << " total generated tokens. Forcing </think> close." << std::endl;
+                }
+            }
+            if (n_generated >= max_output_tokens)
             {
                 My_Log{My_Log::Level::kWarning}
                     << "[LLAMACpp] " << query_type
                     << " Generated " << n_generated
-                    << " tokens, reached max output limit " << max_length_
+                    << " tokens, reached max output limit " << max_output_tokens
                     << ". Stopping generation." << std::endl;
                 stopped_by_output_limit_ = true;
                 should_stop = true;
@@ -453,9 +891,42 @@ public:
             return true;
         };
 
-        // 线性推理主循环，对齐 completion.cpp 非交互（-no-cnv）分支：溢出平移 → 分批 decode → 采样 → 回显 → EOG/n_predict 退出
+        degenerate_repeat_guard::StreamGuard repeat_guard(
+                g_degenerate_repeat_guard_enabled.load(),
+                std::max(0, g_degenerate_repeat_guard_max_period.load()),
+                static_cast<size_t>(std::max(0, g_degenerate_repeat_guard_min_span_bytes.load())));
+
+        auto guarded_emit = [&](llama_token id) -> bool
+        {
+            if (!emit_generated_token(id))
+            {
+                return false;
+            }
+            const auto decision = repeat_guard.Observe(static_cast<int32_t>(id), last_piece_chars);
+            if (!decision.abort)
+            {
+                return true;
+            }
+            stopped_by_repeat_guard_ = true;
+            should_stop = true;
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACpp] " << query_type
+                << " Degenerate repeat guard stopped period=" << decision.period
+                << " span_chars=" << decision.span_chars
+                << " n_generated=" << n_generated << "\n";
+            return false;
+        };
+
         while (n_remain != 0)
         {
+            if (is_stop_requested())
+            {
+                should_stop = true;
+                My_Log{My_Log::Level::kWarning}
+                    << "[LLAMACpp] " << query_type << " Query interrupted by Stop() after "
+                    << n_generated << " tokens\n";
+                break;
+            }
             if (!embd.empty())
             {
                 int max_embd_size = n_ctx - 4;
@@ -464,7 +935,6 @@ public:
                     embd.resize(max_embd_size);
                 }
 
-                // 上下文溢出时的 n_keep 平移（对齐 completion.cpp:609-637）
                 if (n_past + (int) embd.size() >= n_ctx)
                 {
                     const int n_left = n_past - n_keep;
@@ -472,12 +942,13 @@ public:
                     llama_memory_seq_rm(mem, 0, n_keep, n_keep + n_discard);
                     llama_memory_seq_add(mem, 0, n_keep + n_discard, n_past, -n_discard);
                     n_past -= n_discard;
+                    ckpt_points.clear();
+                    prefix_cache_valid_ = false;
                     My_Log{My_Log::Level::kWarning}
                         << "[LLAMACpp] " << query_type
                         << " Context overflow: discarded " << n_discard << " tokens, n_past=" << n_past << "\n";
                 }
 
-                // 按 n_batch（非 n_ubatch）分批 decode，对齐 completion.cpp:684-703
                 if (!prefill_done && t_prefill_start_ms == 0)
                 {
                     t_prefill_start_ms = now_ms();
@@ -486,18 +957,38 @@ public:
                 if (llama_decode(ctx, llama_batch_get_one(embd.data(), (int) embd.size())))
                 {
                     My_Log{My_Log::Level::kError} << "[LLAMACpp] " << query_type << " llama_decode FAILED\n";
+                    prefix_cache_valid_ = false;
+                    {
+                        std::lock_guard<std::mutex> lk(m);
+                        done = true;
+                    }
+                    cv.notify_all();
                     return false;
+                }
+
+                if (is_speculative_)
+                {
+                    common_batch batch_chunk(ctx);
+                    for (size_t i = 0; i < embd.size(); ++i)
+                    {
+                        batch_chunk.add(embd[i], (llama_pos) (n_past + (int) i), {0}, false);
+                    }
+                    common_speculative_process(spec_.get(), batch_chunk);
                 }
 
                 n_past += (int) embd.size();
                 total_decode_batches++;
 
+                if (prefix_cache_on && !prefill_done &&
+                    std::find(ckpt_points.begin(), ckpt_points.end(), n_past) != ckpt_points.end())
+                {
+                    SavePrefixCheckpoint(ctx, ctx_dft, n_past);
+                }
+
                 if (!prefill_done)
                 {
                     total_prefill_tokens += (int) embd.size();
 
-                    // Prefill 阶段心跳：每隔 kPrefillHeartbeatIntervalMs 毫秒向客户端发送一次保活消息，
-                    // 防止中间代理因长时间无数据而超时断开；heartbeat 返回 false 表示客户端已断开，立即中止 prefill。
                     if (prefill_heartbeat)
                     {
                         auto t_now_hb = std::chrono::steady_clock::now();
@@ -512,7 +1003,6 @@ public:
                                      << ", elapsed_ms=" << elapsed_hb << "\n";
                             if (!prefill_heartbeat())
                             {
-                                // 连接已断开，立即中止 prefill
                                 My_Log{My_Log::Level::kWarning}
                                     << "[LLAMACpp] " << query_type
                                     << " Prefill aborted: connection broken at n_past=" << n_past
@@ -520,8 +1010,7 @@ public:
                                 {
                                     std::lock_guard<std::mutex> lk(m);
                                     done = true;
-                                    // 必须 notify，否则若外部调用 Stop() 等待 done==true，
-                                    // 将因无通知而永久阻塞（cv.wait 不会自动唤醒）。
+
                                     cv.notify_one();
                                 }
                                 return false;
@@ -533,7 +1022,6 @@ public:
 
             embd.clear();
 
-            // is_generated_token：区分"采样出的新 token"与"转发摄入的 prompt token"，仅回显前者
             bool is_generated_token = false;
             if (effective_prompt_len <= n_consumed)
             {
@@ -550,7 +1038,20 @@ public:
                     break;
                 }
 
-                const llama_token id = common_sampler_sample(smpl, ctx, -1);
+                llama_token id;
+                if (think_force_closing && !think_force_tokens.empty())
+                {
+                    id = think_force_tokens.front();
+                    think_force_tokens.erase(think_force_tokens.begin());
+                    if (think_force_tokens.empty())
+                    {
+                        think_force_closing = false;
+                    }
+                }
+                else
+                {
+                    id = common_sampler_sample(smpl, ctx, -1);
+                }
                 common_sampler_accept(smpl, id, true);
                 embd.push_back(id);
                 is_generated_token = true;
@@ -563,19 +1064,19 @@ public:
                     embd.push_back(embd_inp[n_consumed]);
                     common_sampler_accept(smpl, embd_inp[n_consumed], false);
                     ++n_consumed;
-                    if ((int) embd.size() == params_.n_batch)
+                    if ((int) embd.size() == params_.n_batch ||
+                        std::find(ckpt_points.begin(), ckpt_points.end(), n_consumed) != ckpt_points.end())
                     {
                         break;
                     }
                 }
             }
 
-            // 仅回显生成出的 token，绝不回显 prompt 本身（与 completion.cpp 作为 CLI 会打印 prompt 不同）
             if (is_generated_token)
             {
                 for (auto id: embd)
                 {
-                    if (!emit_generated_token(id))
+                    if (!guarded_emit(id))
                     {
                         break;
                     }
@@ -590,7 +1091,6 @@ public:
                 break;
             }
 
-            // 结束生成判断：非交互模式下的单一退出点，对齐 completion.cpp:970
             if (eog_hit)
             {
                 My_Log{}.original(true) << "\n";
@@ -608,65 +1108,106 @@ public:
             llama_tokens draft;
             const int n_draft_max = std::max(1, params_.speculative.draft.n_max);
 
-            // drafter（如 dflash2）自身的解码/缓存状态只能通过 common_speculative_process() 驱动；
-            // prompt 部分虽然已经在上面共享的 prefill 循环里 decode 进了 target ctx，但从未喂给过
-            // spec_，drafter 对 prompt 一无所知。这里用一个只含 prompt token 的 batch 补喂一次，
-            // 对齐官方参考实现 examples/speculative-simple/speculative-simple.cpp 的顺序（prompt
-            // process 必须先于 common_speculative_begin），否则首轮草稿会在对 prompt 一无所知的
-            // 情况下生成，质量无法保证。
-            {
-                llama_batch batch_prompt = llama_batch_init((int) spec_prompt.size(), 0, 1);
-                for (size_t i = 0; i < spec_prompt.size(); ++i)
-                {
-                    common_batch_add(batch_prompt, spec_prompt[i], (llama_pos) i, {kSpecSeqId}, false);
-                }
-                common_speculative_process(spec_.get(), batch_prompt);
-                llama_batch_free(batch_prompt);
-            }
-
             common_speculative_begin(spec_.get(), kSpecSeqId, spec_prompt);
 
             llama_batch batch_tgt = llama_batch_init(params_.n_batch, 0, 1);
+            common_batch spec_batch_tgt(ctx);
+            auto add_batch_token = [](llama_batch &batch, llama_token id, llama_pos pos, llama_seq_id seq_id, bool logits)
+            {
+                const int32_t index = batch.n_tokens++;
+                batch.token[index] = id;
+                batch.pos[index] = pos;
+                batch.n_seq_id[index] = 1;
+                batch.seq_id[index][0] = seq_id;
+                batch.logits[index] = logits;
+            };
             bool decode_failed = false;
 
             while (n_remain != 0)
             {
+                if (is_stop_requested())
+                {
+                    should_stop = true;
+                    My_Log{My_Log::Level::kWarning}
+                        << "[LLAMACpp] " << query_type << " Speculative query interrupted by Stop() after "
+                        << n_generated << " tokens\n";
+                    break;
+                }
+                if (n_past + 1 + n_draft_max >= n_ctx)
+                {
+                    My_Log{My_Log::Level::kWarning}
+                        << "[LLAMACpp] " << query_type
+                        << " Context limit reached (n_past=" << n_past << ", n_ctx=" << n_ctx
+                        << "). Stopping generation." << std::endl;
+                    stopped_by_output_limit_ = true;
+                    should_stop = true;
+                    break;
+                }
+
+                if (think_force_closing && !think_force_tokens.empty())
+                {
+                    llama_token forced_id = think_force_tokens.front();
+                    think_force_tokens.erase(think_force_tokens.begin());
+                    if (think_force_tokens.empty())
+                    {
+                        think_force_closing = false;
+                    }
+
+                    batch_tgt.n_tokens = 0;
+                    spec_batch_tgt.clear();
+                    add_batch_token(batch_tgt, id_last, n_past++, kSpecSeqId, true);
+                    spec_batch_tgt.add(id_last, n_past - 1, kSpecSeqId, true);
+                    if (llama_decode(ctx, batch_tgt))
+                    {
+                        My_Log{My_Log::Level::kError}
+                            << "[LLAMACpp] " << query_type << " forced-close llama_decode FAILED\n";
+                        decode_failed = true;
+                        break;
+                    }
+                    common_speculative_process(spec_.get(), spec_batch_tgt);
+                    common_sampler_accept(smpl, forced_id, true);
+                    spec_prompt.push_back(id_last);
+                    id_last = forced_id;
+                    --n_remain;
+                    if (!emit_generated_token(id_last))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 if (draft.empty())
                 {
                     common_speculative_get_draft_params(spec_.get(), kSpecSeqId) = {
-                            /*.drafting =*/ true,
-                            /*.n_max    =*/ n_draft_max,
-                            /*.pos0     =*/ n_past,
-                            /*.id_last  =*/ id_last,
-                            /*.prompt   =*/ &spec_prompt,
-                            /*.result   =*/ &draft,
+                                            true,
+                                            n_draft_max,
+                                            n_past,
+                                            id_last,
+                                            &spec_prompt,
+                                            &draft,
                     };
+                    const int64_t t_draft0 = now_ms();
                     common_speculative_draft(spec_.get());
+                    spec_draft_ms += now_ms() - t_draft0;
                     n_draft_proposed_total += (int64_t) draft.size();
 
-                    // 对齐官方参考实现 examples/speculative-simple/speculative-simple.cpp:206-213——
-                    // common_speculative_draft() 对 dflash/dflash2 drafter 而言，无条件把整块
-                    // n_max+1 个 token（id_last + n_max 个 mask token）一次性 decode 进 drafter
-                    // 自己的 KV cache（fork common/speculative.cpp 的
-                    // common_speculative_impl_draft_dflash::draft()，单次 llama_decode 覆盖
-                    // pos0..pos0+n_max，与实际采样/接受了多少 token 无关）。这段写入只是"投机性
-                    // 噪声块"，验证前必须立即回滚到 pos0，否则 drafter ctx 的 KV 水位线会比预期
-                    // 多出恰好 n_max，导致后续 llama_decode 命中 M-RoPE 位置一致性校验失败
-                    // （llama_decode: failed to decode, ret=-1，X-Y 恒等于 spec_draft_n_max）。
-                    // 回滚位置对齐参考实现的 ckpt.pos_max+1，即本轮起始时的 n_past（此刻尚未 ++）。
                     if (params_.speculative.draft.ctx_dft)
                     {
                         llama_memory_seq_rm(llama_get_memory(params_.speculative.draft.ctx_dft), kSpecSeqId, n_past, -1);
                     }
                 }
 
-                common_batch_clear(batch_tgt);
-                common_batch_add(batch_tgt, id_last, n_past++, {kSpecSeqId}, true);
+                batch_tgt.n_tokens = 0;
+                spec_batch_tgt.clear();
+                add_batch_token(batch_tgt, id_last, n_past++, kSpecSeqId, true);
+                spec_batch_tgt.add(id_last, n_past - 1, kSpecSeqId, true);
                 for (size_t i = 0; i < draft.size(); ++i)
                 {
-                    common_batch_add(batch_tgt, draft[i], n_past + (int) i, {kSpecSeqId}, true);
+                    add_batch_token(batch_tgt, draft[i], n_past + (int) i, kSpecSeqId, true);
+                    spec_batch_tgt.add(draft[i], n_past + (int) i, kSpecSeqId, true);
                 }
 
+                const int64_t t_verify0 = now_ms();
                 if (llama_decode(ctx, batch_tgt))
                 {
                     My_Log{My_Log::Level::kError}
@@ -674,21 +1215,33 @@ public:
                     decode_failed = true;
                     break;
                 }
+                const int64_t t_verify1 = now_ms();
+                spec_verify_ms += t_verify1 - t_verify0;
+                ++spec_rounds;
 
-                common_speculative_process(spec_.get(), batch_tgt);
+                common_speculative_process(spec_.get(), spec_batch_tgt);
+                const int64_t t_readback1 = now_ms();
+                spec_readback_ms += t_readback1 - t_verify1;
 
                 auto ids = common_sampler_sample_and_accept_n(smpl, ctx, draft);
+                spec_post_ms += now_ms() - t_readback1;
                 common_speculative_accept(spec_.get(), kSpecSeqId, (uint16_t) (ids.size() - 1));
                 n_draft_accepted_total += (int64_t) ids.size() - 1;
+                if (draft_accept_hist.size() < ids.size())
+                {
+                    draft_accept_hist.resize(ids.size(), 0);
+                }
+                draft_accept_hist[ids.size() - 1]++;
                 n_past += (int) ids.size() - 1;
 
                 bool stop_now = false;
-                for (auto next_id: ids)
+                for (size_t j = 0; j < ids.size(); ++j)
                 {
+                    const llama_token next_id = ids[j];
                     spec_prompt.push_back(id_last);
                     id_last = next_id;
                     --n_remain;
-                    if (!emit_generated_token(id_last))
+                    if (!guarded_emit(id_last))
                     {
                         stop_now = true;
                         break;
@@ -710,8 +1263,15 @@ public:
 
             llama_batch_free(batch_tgt);
 
+            if (!decode_failed && eog_hit && prefix_cache_on && !is_aux_inference && !skip_checkpoint_save_
+                && (int) spec_prompt.size() == n_past)
+            {
+                SavePrefixCheckpoint(ctx, ctx_dft, n_past, &spec_prompt);
+            }
+
             if (decode_failed)
             {
+                prefix_cache_valid_ = false;
                 std::lock_guard<std::mutex> lk(m);
                 done = true;
                 cv.notify_one();
@@ -745,13 +1305,6 @@ public:
         double gen_rate_llama = (perf_ctx.t_eval_ms > 0) ?
             (perf_ctx.n_eval * 1000.0) / perf_ctx.t_eval_ms : 0.0;
 
-        // 投机解码下 target context 的 decode() 调用永远是"批量验证草稿窗口"，从不做单 token 调用；
-        // llama.cpp 内部 perf 计数器按"这次 decode 排队了多少 token"分类（==1 才计入 n_eval/生成，
-        // >1 全部计入 n_p_eval/prefill，见 fork src/llama-context.cpp::decode()），导致 n_eval 恒为
-        // 0（llama_gen 恒为 0.0 tok/s），且 llama_prefill 被真实 prompt prefill 与后续每一轮 draft
-        // 验证批次混在一起，两者在投机模式下都不再是"每 token"含义。这是 llama.cpp/fork 底层计数
-        // 器的口径限制（批大小驱动的分类，非我们代码的计时遗漏），故用 n/a 标注，避免被误读为"生成
-        // 失败"；真实吞吐看 gen_rate（我们自己端到端计时）与 draft_accepted（详见 llama_cpp.md）。
         std::ostringstream llama_perf_oss;
         if (spec_)
         {
@@ -770,13 +1323,76 @@ public:
                  << " | gen_rate=" << std::fixed << std::setprecision(1) << gen_rate << " tok/s"
                  << " | " << llama_perf_oss.str()
                  << (spec_ ? (" | draft_proposed=" + std::to_string(n_draft_proposed_total) +
-                              " | draft_accepted=" + std::to_string(n_draft_accepted_total)) : std::string())
+                              " | draft_accepted=" + std::to_string(n_draft_accepted_total) +
+                              " | spec_rounds=" + std::to_string(spec_rounds) +
+                              " | draft_ms=" + std::to_string(spec_draft_ms) +
+                              " | verify_ms=" + std::to_string(spec_verify_ms) +
+                              " | readback_ms=" + std::to_string(spec_readback_ms) +
+                              " | post_ms=" + std::to_string(spec_post_ms)) : std::string())
+                 << (stopped_by_repeat_guard_ ? " | degenerate_repeat_guard=1" : "")
                  << "\n";
 
         if (is_aux_inference && !generated_text_buf.empty()) {
-            // 打印完整生成文本（辅助推理结果）
             My_Log{} << "[LLAMACpp] " << query_type
                      << " Full generated text: \"" << generated_text_buf << "\"\n";
+        }
+
+        if (is_aux_inference)
+        {
+            aux_ms_accum_ += total_ms;
+            ++aux_calls_accum_;
+        }
+        else
+        {
+            int64_t t_query_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                t_query_start.time_since_epoch()).count();
+            int64_t ttft_ms = (t_gen_start_ms > 0) ? (t_gen_start_ms - t_query_start_ms) : -1;
+            int64_t prefill_ms = (prefill_done && t_prefill_end_ms > t_prefill_start_ms) ?
+                (t_prefill_end_ms - t_prefill_start_ms) : 0;
+            double prefill_tok_s = (prefill_ms > 0 && total_prefill_tokens > 0) ?
+                (total_prefill_tokens * 1000.0 / prefill_ms) : 0.0;
+
+            json metrics = json::object();
+            metrics["prompt_tokens"] = (int) embd_inp.size();
+            metrics["gen_tokens"] = n_generated;
+            metrics["prefix_reused_tokens"] = n_reuse;
+            metrics["aux_ms"] = aux_ms_accum_;
+            metrics["aux_calls"] = aux_calls_accum_;
+            aux_ms_accum_ = 0;
+            aux_calls_accum_ = 0;
+            metrics["ttft_ms"] = ttft_ms;
+            metrics["prefill_ms"] = prefill_ms;
+            metrics["prefill_tokens"] = total_prefill_tokens;
+            metrics["prefill_tok_s"] = prefill_tok_s;
+            metrics["decode_ms"] = gen_elapsed_ms;
+            metrics["decode_tok_s"] = gen_rate;
+            if (spec_)
+            {
+                metrics["draft_proposed"] = n_draft_proposed_total;
+                metrics["draft_accepted"] = n_draft_accepted_total;
+                metrics["draft_acceptance_rate"] = (n_draft_proposed_total > 0) ?
+                    ((double) n_draft_accepted_total / (double) n_draft_proposed_total) : 0.0;
+                metrics["draft_accept_hist"] = draft_accept_hist;
+                metrics["spec_rounds"] = spec_rounds;
+                metrics["spec_draft_ms"] = spec_draft_ms;
+                metrics["spec_verify_ms"] = spec_verify_ms;
+                metrics["spec_post_ms"] = spec_post_ms;
+                metrics["spec_readback_ms"] = spec_readback_ms;
+            }
+            else
+            {
+                metrics["draft_proposed"] = nullptr;
+                metrics["draft_accepted"] = nullptr;
+                metrics["draft_acceptance_rate"] = nullptr;
+            }
+            {
+                std::lock_guard<std::mutex> metrics_lock(trace_metrics_mutex_);
+                last_trace_metrics_ = metrics;
+            }
+            if (gen_rate > 0.0 && n_generated >= 16)
+            {
+                last_decode_tok_s_ = gen_rate;
+            }
         }
 
         std::lock_guard<std::mutex> lk(m);
@@ -793,9 +1409,6 @@ public:
         }
         cv.notify_all();
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-        // 先分离 threadpool，再释放（顺序必须）
         llama_context *ctx = llama_init ? llama_init->context() : nullptr;
         if (ctx)
         {
@@ -813,25 +1426,21 @@ public:
             threadpool_batch = nullptr;
         }
 
-        // 投机解码双 context 析构顺序契约见同名文档 llama_cpp.md：draft 必须先于 target 释放。
         spec_.reset();
         draft_init_.reset();
 
-        // llama_init 释放时会自动释放 model/context/sampler，sampler 的所有权属于 llama_init，
-        // 不要手动释放。
         if (llama_init)
         {
             llama_init.reset();
             smpl = nullptr;
         }
-
-        llama_backend_free();
     }
 
+    LlamaBackendRef backend_ref_;
     common_params params_;
+    llama_flash_attn_type draft_flash_attn_ = LLAMA_FLASH_ATTN_TYPE_AUTO;
     common_init_result_ptr llama_init;
 
-    // 投机解码双 context 生命周期契约见同名文档 llama_cpp.md（draft 必须先于 target 析构）
     common_speculative_init_result_ptr draft_init_;
     common_speculative_ptr spec_;
     bool is_speculative_ = false;
@@ -841,6 +1450,7 @@ public:
     void (*ggml_threadpool_free_fn)(ggml_threadpool *){};
 
     const llama_vocab *vocab = nullptr;
+    llama_token harmony_start_token_ = LLAMA_TOKEN_NULL;
     common_sampler *smpl = nullptr;
     ggml_threadpool *threadpool_batch{};
     ggml_threadpool *threadpool{};
@@ -853,16 +1463,295 @@ public:
 
     std::mutex m;
     std::condition_variable cv;
-    bool done{false};
+    bool done{true};
 
-    // Fix: 最大输出 token 数（由 SetParams 设置，默认 4096）
-    int max_length_ = 4096;
-    // Fix: 是否因输出 token 限制而停止生成
+    int max_length_ = 0;
     bool stopped_by_output_limit_ = false;
+    bool stopped_by_repeat_guard_ = false;
+
+    mutable std::mutex trace_metrics_mutex_;
+    json last_trace_metrics_ = nullptr;
+    double last_decode_tok_s_ = 0.0;
+    int think_time_budget_s_ = 0;
+    int think_min_tokens_ = 0;
+    int think_max_tokens_ = 0;
+    int think_ctx_reserve_ = 0;
+
+    bool think_force_min_floor_ = false;
+    bool skip_checkpoint_save_ = false;
+    int64_t aux_ms_accum_ = 0;
+    int64_t aux_calls_accum_ = 0;
+
+    struct PrefixCheckpoint
+    {
+        int pos = 0;
+        std::vector<uint8_t> tgt;
+        std::vector<uint8_t> dft;
+        std::vector<uint8_t> spec;
+    };
+
+    bool prefix_cache_valid_ = false;
+    std::vector<llama_token> prefix_cache_tokens_;
+    std::vector<PrefixCheckpoint> prefix_ckpts_;
+
+    void ClearPrefixCache()
+    {
+        prefix_cache_valid_ = false;
+        prefix_cache_tokens_.clear();
+        prefix_ckpts_.clear();
+        n_past = 0;
+        n_consumed = 0;
+        if (llama_init && llama_init->context())
+        {
+            llama_memory_clear(llama_get_memory(llama_init->context()), false);
+        }
+        if (is_speculative_ && params_.speculative.draft.ctx_dft)
+        {
+            llama_memory_clear(llama_get_memory(params_.speculative.draft.ctx_dft), false);
+        }
+    }
+
+    json GetLastQueryTraceMetrics() const
+    {
+        std::lock_guard<std::mutex> metrics_lock(trace_metrics_mutex_);
+        return last_trace_metrics_;
+    }
+
+    static bool NeedsPartialState(llama_context *c)
+    {
+        const llama_model *mdl = llama_get_model(c);
+        return llama_model_is_recurrent(mdl) || llama_model_is_hybrid(mdl) || llama_model_n_swa(mdl) > 0;
+    }
+
+    static bool SaveSeqState(llama_context *c, std::vector<uint8_t> &buf)
+    {
+        const size_t n = llama_state_seq_get_size_ext(c, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (n == 0)
+        {
+            return false;
+        }
+        buf.resize(n);
+        return llama_state_seq_get_data_ext(c, buf.data(), buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) > 0;
+    }
+
+    static bool RestoreSeqState(llama_context *c, const std::vector<uint8_t> &buf)
+    {
+        return !buf.empty() &&
+               llama_state_seq_set_data_ext(c, buf.data(), buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) > 0;
+    }
+
+    bool IsMessageStartToken(llama_token token, llama_token bos) const
+    {
+        if (token == bos)
+        {
+            return false;
+        }
+        if (harmony_start_token_ != LLAMA_TOKEN_NULL && token == harmony_start_token_)
+        {
+            return true;
+        }
+        return llama_vocab_is_control(vocab, token);
+    }
+
+    int FindCheckpointPos(int effective_prompt_len, int n_reuse, int nth) const
+    {
+        const llama_token bos = llama_vocab_bos(vocab);
+        llama_token msg_start = LLAMA_TOKEN_NULL;
+        for (int i = 0; i < effective_prompt_len; ++i)
+        {
+            if (IsMessageStartToken(embd_inp[i], bos))
+            {
+                msg_start = embd_inp[i];
+                break;
+            }
+        }
+        int pos = effective_prompt_len;
+        if (msg_start != LLAMA_TOKEN_NULL)
+        {
+            int found = 0;
+            for (int i = effective_prompt_len - 1; i > n_reuse; --i)
+            {
+                if (embd_inp[i] == msg_start)
+                {
+                    ++found;
+                    if (found == nth)
+                    {
+                        pos = i;
+                        break;
+                    }
+                }
+            }
+        }
+        return pos > n_reuse ? pos : -1;
+    }
+
+    std::vector<int> FindHeadCheckpointPos(int effective_prompt_len, int n_reuse, int tail_pos) const
+    {
+        std::vector<int> out;
+        const int n_head = g_llama_prefix_head_checkpoints.load();
+        if (n_head <= 0 || tail_pos <= 0)
+        {
+            return out;
+        }
+        const llama_token bos = llama_vocab_bos(vocab);
+        llama_token msg_start = LLAMA_TOKEN_NULL;
+        int first = -1;
+        for (int i = 0; i < effective_prompt_len; ++i)
+        {
+            if (IsMessageStartToken(embd_inp[i], bos))
+            {
+                msg_start = embd_inp[i];
+                first = i;
+                break;
+            }
+        }
+        if (msg_start == LLAMA_TOKEN_NULL)
+        {
+            return out;
+        }
+        int seen = 0;
+        for (int i = first + 1; i < tail_pos && seen < n_head; ++i)
+        {
+            if (embd_inp[i] == msg_start)
+            {
+                ++seen;
+                if (i > n_reuse)
+                {
+                    out.push_back(i);
+                }
+            }
+        }
+        return out;
+    }
+
+    void SavePrefixCheckpoint(llama_context *c, llama_context *c_dft, int pos, const llama_tokens *tokens = nullptr)
+    {
+        PrefixCheckpoint ck;
+        ck.pos = pos;
+        bool ok = !NeedsPartialState(c) || SaveSeqState(c, ck.tgt);
+        if (ok && c_dft)
+        {
+            ok = !NeedsPartialState(c_dft) || SaveSeqState(c_dft, ck.dft);
+        }
+        if (!ok)
+        {
+            My_Log{My_Log::Level::kWarning} << "[LLAMACpp] Prefix checkpoint save failed at pos=" << pos << "\n";
+            return;
+        }
+        if (spec_ && !common_speculative_get_state(spec_.get(), 0, ck.spec))
+        {
+            ck.spec.clear();
+        }
+        My_Log{} << "[LLAMACpp] Prefix checkpoint saved: pos=" << pos
+                 << " | tgt_bytes=" << ck.tgt.size() << " | dft_bytes=" << ck.dft.size() << "\n";
+        prefix_ckpts_.push_back(std::move(ck));
+        const size_t n_keep_head = (size_t) std::max(0, g_llama_prefix_head_checkpoints.load());
+        if (prefix_ckpts_.size() > n_keep_head + 3)
+        {
+            prefix_ckpts_.erase(prefix_ckpts_.begin() + (long long) n_keep_head);
+        }
+        if (tokens)
+            prefix_cache_tokens_.assign(tokens->begin(), tokens->begin() + pos);
+        else
+            prefix_cache_tokens_.assign(embd_inp.begin(), embd_inp.begin() + pos);
+        prefix_cache_valid_ = true;
+    }
+
+    int MatchPrefixCache(llama_context *c, llama_context *c_dft, int limit)
+    {
+        const bool partial_tgt = NeedsPartialState(c);
+        const bool partial_dft = c_dft && NeedsPartialState(c_dft);
+        const int n_cached = (int) prefix_cache_tokens_.size();
+        int n = 0;
+        const PrefixCheckpoint *hit = nullptr;
+        if (partial_tgt || partial_dft)
+        {
+            for (auto it = prefix_ckpts_.rbegin(); it != prefix_ckpts_.rend(); ++it)
+            {
+                if (it->pos > 0 && it->pos <= limit && it->pos <= n_cached &&
+                    std::equal(prefix_cache_tokens_.begin(), prefix_cache_tokens_.begin() + it->pos, embd_inp.begin()))
+                {
+                    n = it->pos;
+                    hit = &*it;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            const int n_cmp = std::min(n_cached, limit);
+            while (n < n_cmp && prefix_cache_tokens_[n] == embd_inp[n])
+            {
+                ++n;
+            }
+        }
+        if (n == 0)
+        {
+            const int n_cmp = std::min(n_cached, limit);
+            int common = 0;
+            while (common < n_cmp && prefix_cache_tokens_[common] == embd_inp[common])
+            {
+                ++common;
+            }
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACpp] Prefix cache miss: mode="
+                << ((partial_tgt || partial_dft) ? "partial" : "incremental")
+                << ", n_cached=" << n_cached << ", limit=" << limit
+                << ", common_prefix=" << common << "\n";
+            return 0;
+        }
+        bool ok = !partial_tgt || RestoreSeqState(c, hit->tgt);
+        ok = ok && llama_memory_seq_rm(llama_get_memory(c), 0, n, -1);
+        if (ok && c_dft)
+        {
+            ok = !partial_dft || RestoreSeqState(c_dft, hit->dft);
+            ok = ok && llama_memory_seq_rm(llama_get_memory(c_dft), 0, n, -1);
+        }
+        if (!ok)
+        {
+            My_Log{My_Log::Level::kWarning} << "[LLAMACpp] Prefix cache restore failed, full prefill\n";
+            return 0;
+        }
+        if (spec_ && hit && !hit->spec.empty())
+        {
+            common_speculative_set_state(spec_.get(), 0, hit->spec);
+        }
+        if (n < n_cached)
+        {
+            My_Log{} << "[LLAMACpp] Prefix cache fallback hit: pos=" << n << " (latest=" << n_cached << ")\n";
+            const int n_cmp = std::min(n_cached, limit);
+            int common = 0;
+            while (common < n_cmp && prefix_cache_tokens_[common] == embd_inp[common])
+            {
+                ++common;
+            }
+            std::string detail;
+            for (const auto &ck : prefix_ckpts_)
+            {
+                const char *state = ck.pos > limit      ? "over_limit"
+                                    : ck.pos > n_cached ? "over_cached"
+                                    : std::equal(prefix_cache_tokens_.begin(), prefix_cache_tokens_.begin() + ck.pos,
+                                                 embd_inp.begin())
+                                        ? "match"
+                                        : "mismatch";
+                detail += std::to_string(ck.pos) + ":" + state + " ";
+            }
+            My_Log{} << "[LLAMACpp] Prefix cache fallback detail: limit=" << limit << ", common_prefix=" << common
+                     << ", checkpoints=" << detail << "\n";
+        }
+        prefix_ckpts_.erase(std::remove_if(prefix_ckpts_.begin(), prefix_ckpts_.end(),
+                                           [n](const PrefixCheckpoint &ck) { return ck.pos > n; }),
+                            prefix_ckpts_.end());
+        const size_t n_keep_head = (size_t) std::max(0, g_llama_prefix_head_checkpoints.load());
+        if (prefix_ckpts_.size() > n_keep_head + 1)
+        {
+            prefix_ckpts_.erase(prefix_ckpts_.begin() + (long long) n_keep_head, prefix_ckpts_.end() - 1);
+        }
+        prefix_cache_tokens_.resize(n);
+        return n;
+    }
 
 private:
-    // 把 ggml/llama 内部日志按 ggml_log_level 映射到项目统一日志体系（My_Log::Level）转发，
-    // 遵循项目默认日志级别（kWarning）过滤，不再使用裸时间戳 fprintf 直接写 stderr。
     static void RegisterLogAdapter()
     {
         llama_log_set([](ggml_log_level level, const char *text, void * /*user_data*/)
@@ -903,11 +1792,10 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
         }
     }
 
-    // 投机解码检测必须在构造 argv 之前完成：-fa/-c/--reasoning-budget 等用户给定的激进参数
-    // 需要在 common_params_parse 阶段就生效（这些 flag 本身在白名单内）；而 -md/--spec-type/
-    // --spec-draft-n-max/--spec-draft-p-min 这 4 个投机专用 flag 不在 LLAMA_EXAMPLE_COMPLETION 白名单
-    // 内，必须在 parse 成功后用 C++ 代码直接赋值（见下方）。完整契约见同名文档 llama_cpp.md。
     llama_speculative::DraftModelConfig draft_config;
+    int configured_n_batch = 0;
+    int configured_n_ubatch = 0;
+    std::vector<std::string> configured_extra_args;
     try
     {
         const std::string &config_path = model_config_.i_model_config_.get_config_path();
@@ -917,6 +1805,28 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
             json model_json;
             config_stream >> model_json;
             draft_config = llama_speculative::DraftModelConfig::ParseFrom(model_json);
+            if (model_json.is_object() && model_json.contains("llama") && model_json["llama"].is_object())
+            {
+                const json &llama_block = model_json["llama"];
+                if (llama_block.contains("n_batch") && llama_block["n_batch"].is_number_integer())
+                {
+                    configured_n_batch = llama_block["n_batch"].get<int>();
+                }
+                if (llama_block.contains("n_ubatch") && llama_block["n_ubatch"].is_number_integer())
+                {
+                    configured_n_ubatch = llama_block["n_ubatch"].get<int>();
+                }
+                if (llama_block.contains("extra_args") && llama_block["extra_args"].is_array())
+                {
+                    for (const auto &arg: llama_block["extra_args"])
+                    {
+                        if (arg.is_string())
+                        {
+                            configured_extra_args.push_back(arg.get<std::string>());
+                        }
+                    }
+                }
+            }
         }
     }
     catch (...)
@@ -924,19 +1834,9 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
         My_Log{My_Log::Level::kDebug}
             << "[LLAMACpp] Failed to read optional draft_model field from model config.json, ignored\n";
     }
-    const bool speculative_requested = draft_config.present && !draft_config.path.empty();
+    bool speculative_requested = draft_config.present && !draft_config.path.empty();
 
-    // 在初始化 llama.cpp 后端之前设置该 OpenCL Adreno 大缓冲区环境变量。该后端只看变量是否存在、
-    // 不看取值。workspace/qwen38-dflash2-x2-90-repro/README.md 105-110 行建议投机解码保持该
-    // 变量 unset——但那条建议是针对 README 自己验证过的基线命令行 `-c 8192`（该配置下最大单个
-    // 分配约 404 MiB，明显低于不设该变量时约 2GB 的地址算术上限）。我们的投机解码路径强制使用
-    // 用户给定的激进值 `-c 32768`（见下方 n_ctx 赋值），是 README 基线的 4 倍；已实测证实：
-    // unset 该变量时，target 模型（27B）在这个更大的上下文尺寸下会在 GPU 与 CPU 两条路径都
-    // 抛出 "bad allocation"（服务日志：GGUFVerify GPU/CPU load failed: bad allocation），说明
-    // 某个随 n_ctx 缩放的单一缓冲区（可能是完整 KV cache 缓冲或注意力计算缓冲）在 32768 上下文
-    // 下已超出该 2GB 上限——必须保持该变量为 "1" 才能在这个上下文尺寸下成功分配，功能正确性优先
-    // 于 README 描述的这一点性能损耗。现有单模型 GGUF 路径（gemma4/gpt-oss-20b 等）本就一直设为
-    // "1"，此处统一为无条件设置，不再区分投机解码分支。
+    PrepareHexagonEnvironment();
 #if defined(_WIN32)
     _putenv_s("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER", "1");
 #else
@@ -944,64 +1844,159 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
 #endif
     My_Log{} << "[Env] GGML_OPENCL_ADRENO_USE_LARGE_BUFFER=1 set\n";
 
-    // 上下文窗口大小：未配置时使用默认值；声明了 draft_model 的模型强制使用用户给定的激进值
-    // -c 32768，与 -ngld 99（下方 C++ 直接赋值 params.speculative.draft.*）同属一组只在声明了
-    // draft_model 时才生效的硬编码值。
     size_t configured_context_size = model_config_.get_context_size();
-    int n_ctx = configured_context_size > 0 ? static_cast<int>(configured_context_size) : 8192;
+    int n_ctx;
     if (speculative_requested)
     {
-        n_ctx = 32768;
+
+        n_ctx = static_cast<int>(llama_speculative::ResolveContextSizeByPhysicalMemory());
+    }
+    else
+    {
+        n_ctx = configured_context_size > 0 ? static_cast<int>(configured_context_size) : 8192;
     }
 
     std::string device = model_config_.get_device();
     std::transform(device.begin(), device.end(), device.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-    // 直接构造与 llama-completion.exe（非投机分支）/llama-server.exe（投机分支）完全等价的
-    // 命令行参数，交给 common_params_parse 走与 CLI 工具完全相同的解析/后处理路径——避免手动
-    // 逐字段赋值遗漏只在参数解析时才生效的设置（如 --device），GPU/CPU 取值均已用
-    // llama-completion.exe 反复 A/B 实测验证为最快组合。
+    std::vector<std::string> configured_devices = model_config_.get_devices_effective();
+    if (configured_devices.empty())
+    {
+        configured_devices = {device == "cpu" ? "cpu" : (device == "npu" ? "npu" : "gpu")};
+    }
+    const auto configured_has = [&configured_devices](const char *name)
+    {
+        return std::find(configured_devices.begin(), configured_devices.end(), name) != configured_devices.end();
+    };
+    bool want_npu = configured_has("npu");
+    bool want_gpu = configured_has("gpu");
+    const bool want_cpu_share = configured_has("cpu");
+    if (want_npu && !LlamaCppHasHtpDevice())
+    {
+        My_Log{My_Log::Level::kWarning}
+            << "[LLAMACppBuilder] npu requested (device=" << device
+            << ") but HTP0 is not registered; falling back to GPUOpenCL" << std::endl;
+        want_npu = false;
+        want_gpu = true;
+    }
+    if (!want_npu && !want_gpu)
+    {
+        device = "cpu";
+    }
+    bool htp_draft_dropped = false;
+    if (speculative_requested && want_npu)
+    {
+        My_Log{My_Log::Level::kWarning}
+            << "[LLAMACppBuilder] speculative decoding is disabled on HTP0 (the DSP aborts the draft warm-up decode with "
+               "dspqueue_read 0x2e); loading the main model without the draft model on "
+            << (want_gpu ? "HTP0+GPUOpenCL" : "HTP0") << std::endl;
+        speculative_requested = false;
+        htp_draft_dropped = true;
+    }
+    std::vector<std::string> accelerators;
+    for (const auto &name: configured_devices)
+    {
+        if ((name == "npu" && want_npu) || (name == "gpu" && want_gpu))
+        {
+            accelerators.emplace_back(name == "npu" ? "HTP0" : "GPUOpenCL");
+        }
+    }
+    if (want_gpu && std::find(accelerators.begin(), accelerators.end(), "GPUOpenCL") == accelerators.end())
+    {
+        accelerators.emplace_back("GPUOpenCL");
+    }
+    std::string accelerator_list;
+    for (const auto &name: accelerators)
+    {
+        accelerator_list += (accelerator_list.empty() ? "" : ",") + name;
+    }
+    {
+        std::string devices_text;
+        for (const auto &d: configured_devices)
+        {
+            devices_text += (devices_text.empty() ? "" : "+") + d;
+        }
+        My_Log{} << "[LLAMACppBuilder] device=" << device << ", devices_effective="
+                 << (devices_text.empty() ? "(legacy)" : devices_text) << ", accelerators="
+                 << (accelerator_list.empty() ? "none(cpu)" : accelerator_list) << "\n";
+    }
+
+    const llama_runtime::RuntimePlan *plan =
+        (speculative_requested && model_config_.has_runtime_plan()) ? &model_config_.runtime_plan()
+                                                                    : nullptr;
+    if (plan)
+    {
+        if (plan->ctx_effective > 0 && static_cast<int>(plan->ctx_effective) != n_ctx)
+        {
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACppBuilder] context_size clamped by planner: " << n_ctx << " -> "
+                << plan->ctx_effective << std::endl;
+            n_ctx = static_cast<int>(plan->ctx_effective);
+        }
+        My_Log{My_Log::Level::kWarning} << "[LLAMACppBuilder] [Planner] " << plan->rationale
+                                        << std::endl;
+    }
+
+    auto parse_flash_attn = [](const std::string &value, llama_flash_attn_type fallback) {
+        if (value == "on")
+        {
+            return LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        if (value == "off")
+        {
+            return LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        }
+        return fallback;
+    };
+    const llama_flash_attn_type draft_flash_attn =
+            plan ? (llama_runtime::FlashAttnEnabled(plan->fa_draft) ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                                                                    : LLAMA_FLASH_ATTN_TYPE_DISABLED)
+                 : parse_flash_attn(draft_config.draft_flash_attn, LLAMA_FLASH_ATTN_TYPE_AUTO);
+
     std::vector<std::string> arg_strings = {
         "GenieService.exe",
         "--model", gguf_path,
         "--ctx-size", std::to_string(n_ctx),
         "--no-warmup",
         "-s", "42",
-        "-fa", speculative_requested ? "off" : "on",
     };
+    if (plan)
+    {
+        arg_strings.insert(arg_strings.end(),
+                           {"-fa", llama_runtime::FlashAttnEnabled(plan->fa_target) ? "on" : "off"});
+    }
+    else if (!draft_config.flash_attn.empty())
+    {
+        arg_strings.insert(arg_strings.end(), {"-fa", draft_config.flash_attn});
+    }
     if (!speculative_requested)
     {
-        // --fit（自动显存/上下文拟合）在投机解码分支必须保持 llama.cpp 官方默认值 on：原生
-        // llama-server.exe 用同一批模型+同一套激进参数跑通时，日志里的 "failed to measure the
-        // memory of the extra model, fitting without it" 正是 fitting 阶段的正常输出——dflash
-        // drafter 的 context 必须在 target ctx 之后才能建立，fitting 逻辑对此有专门容错。强制
-        // --fit off 会让 target/draft 双 context 一次性按满额申请显存，在本机（大缓冲区模式实际
-        // 被驱动编译器拒绝）直接抛 std::bad_alloc。
         arg_strings.insert(arg_strings.end(), {"--fit", "off"});
 
-        // -no-cnv 的 .set_examples() 只注册了 LLAMA_EXAMPLE_COMPLETION，投机分支下面会切到
-        // LLAMA_EXAMPLE_SERVER 解析（该 example 不认识这个 flag，会直接 invalid argument 导致
-        // parse 失败），因此只在非投机分支拼接；我们代码从不读 params.conversation_mode，去掉
-        // 对非投机分支零影响。
         arg_strings.push_back("-no-cnv");
     }
     if (speculative_requested)
     {
-        // 用户给定的原始 llama-server.exe 命令行：
-        // --spec-draft-n-max 7 --spec-draft-p-min 0 -fa 0 -ngl 99 -ngld 99 -c 32768
-        // --reasoning-budget 3072，以及 -md/--spec-type。这 5 个投机专用 flag（-md/--spec-type/
-        // --spec-draft-n-max/--spec-draft-p-min/-ngld）的 .set_examples() 范围包含
-        // LLAMA_EXAMPLE_SERVER、不包含 LLAMA_EXAMPLE_COMPLETION，因此本分支下面把
-        // common_params_parse 的 example 切到 LLAMA_EXAMPLE_SERVER，让它们走原生 argv 解析，
-        // 不再需要 parse 后手动二次赋值 params.speculative.*。
-        arg_strings.insert(arg_strings.end(), {"--reasoning-budget", "3072"});
+        if (model_config_.is_thinking_model())
+        {
+            arg_strings.insert(arg_strings.end(), {"--reasoning-budget", "3072"});
+        }
 
         fs::path draft_path = fs::path(model_config_.get_model_path()) / draft_config.path;
         arg_strings.insert(arg_strings.end(), {"-md", draft_path.string()});
-        if (!draft_config.spec_type.empty())
+
+        std::string spec_type = draft_config.spec_type;
+        if (draft_config.ngram_mod && !spec_type.empty() &&
+            spec_type.find("ngram-mod") == std::string::npos)
         {
-            arg_strings.insert(arg_strings.end(), {"--spec-type", draft_config.spec_type});
+            spec_type += ",ngram-mod";
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACppBuilder] ngram-mod appended to spec_type: " << spec_type << std::endl;
+        }
+        if (!spec_type.empty())
+        {
+            arg_strings.insert(arg_strings.end(), {"--spec-type", spec_type});
         }
         if (draft_config.spec_draft_n_max > 0)
         {
@@ -1010,40 +2005,225 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
         }
         arg_strings.insert(arg_strings.end(),
                             {"--spec-draft-p-min", std::to_string(draft_config.spec_draft_p_min)});
-        if (device != "cpu")
+        const int draft_n_gpu_layers = model_config_.is_speculative_draft_forced_cpu()
+                                           ? 0
+                                           : draft_config.n_gpu_layers;
+        if (device == "cpu")
         {
-            arg_strings.insert(arg_strings.end(), {"-ngld", "99"});
+            arg_strings.insert(arg_strings.end(), {"-ngld", "0"});
+        }
+        else if (draft_n_gpu_layers >= 0)
+        {
+            arg_strings.insert(arg_strings.end(), {"-ngld", std::to_string(draft_n_gpu_layers)});
+        }
+        int fit_target_mib = draft_config.fit_target_mib;
+
+        if (plan && fit_target_mib < 0)
+        {
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACppBuilder] -fitt omitted: no-op on both paths (built-in -ot aborts "
+                   "common_fit_params; explicit -ngl makes fit.cpp give up)" << std::endl;
+        }
+        else if (fit_target_mib < 0 && device != "cpu" && draft_n_gpu_layers != 0)
+        {
+            std::error_code size_ec;
+            const auto draft_bytes = fs::file_size(draft_path, size_ec);
+            if (!size_ec && draft_bytes > 0)
+            {
+                constexpr uint64_t kBytesPerMib = 1ULL << 20;
+                constexpr int kLlamaFitTargetDefaultMib = 1024;
+                const int draft_weight_mib =
+                    static_cast<int>((draft_bytes + kBytesPerMib - 1) / kBytesPerMib);
+                fit_target_mib = kLlamaFitTargetDefaultMib + draft_weight_mib;
+                My_Log{My_Log::Level::kWarning}
+                    << "[LLAMACppBuilder] -fitt auto: " << kLlamaFitTargetDefaultMib << " + draft weights "
+                    << draft_weight_mib << " MiB = " << fit_target_mib << std::endl;
+            }
+        }
+        if (fit_target_mib >= 0)
+        {
+            arg_strings.insert(arg_strings.end(), {"-fitt", std::to_string(fit_target_mib)});
+        }
+        if (!draft_config.target_samplers.empty())
+        {
+            arg_strings.insert(arg_strings.end(), {"--samplers", draft_config.target_samplers});
+        }
+        if (draft_config.target_temp >= 0.0f)
+        {
+            arg_strings.insert(arg_strings.end(), {"--temp", std::to_string(draft_config.target_temp)});
+        }
+        if (draft_config.target_top_k >= 0)
+        {
+            arg_strings.insert(arg_strings.end(), {"--top-k", std::to_string(draft_config.target_top_k)});
+        }
+        if (draft_config.target_top_p >= 0.0f)
+        {
+            arg_strings.insert(arg_strings.end(), {"--top-p", std::to_string(draft_config.target_top_p)});
+        }
+        if (draft_config.ngram_mod_n_min >= 0)
+        {
+            arg_strings.insert(arg_strings.end(),
+                                {"--spec-ngram-mod-n-min", std::to_string(draft_config.ngram_mod_n_min)});
+        }
+        if (draft_config.ngram_mod_n_match >= 0)
+        {
+            arg_strings.insert(arg_strings.end(),
+                                {"--spec-ngram-mod-n-match", std::to_string(draft_config.ngram_mod_n_match)});
         }
     }
+
+    constexpr int kDefaultBatch = 2048;
+    constexpr int kDefaultUbatch = 512;
+
+    int n_batch = configured_n_batch > 0 ? configured_n_batch
+                  : (plan ? static_cast<int>(plan->n_batch) : kDefaultBatch);
+    int n_ubatch = configured_n_ubatch > 0 ? configured_n_ubatch
+                   : (plan ? static_cast<int>(plan->n_ubatch) : kDefaultUbatch);
+    if (configured_n_batch < 0 || configured_n_ubatch < 0)
+    {
+        My_Log{My_Log::Level::kWarning} << "[LLAMACppBuilder] llama.n_batch=" << configured_n_batch
+                                      << " / llama.n_ubatch=" << configured_n_ubatch
+                                      << " must be positive; negative values replaced by defaults "
+                                      << kDefaultBatch << " / " << kDefaultUbatch << "." << std::endl;
+    }
+    if (n_batch > n_ctx)
+    {
+        My_Log{My_Log::Level::kWarning} << "[LLAMACppBuilder] n_batch=" << n_batch << " exceeds n_ctx=" << n_ctx
+                                      << "; clamping n_batch to n_ctx." << std::endl;
+        n_batch = n_ctx;
+    }
+    if (n_ubatch > n_batch)
+    {
+        My_Log{My_Log::Level::kWarning} << "[LLAMACppBuilder] n_ubatch=" << n_ubatch << " exceeds n_batch=" << n_batch
+                                      << "; clamping n_ubatch to n_batch." << std::endl;
+        n_ubatch = n_batch;
+    }
+    constexpr int kHtpLargeModelUbatch = 128;
+    if (want_npu && configured_n_ubatch <= 0 && n_ubatch > kHtpLargeModelUbatch)
+    {
+        const uint64_t htp_budget = llama_speculative::GetTotalPhysicalMemoryBytes() / 2;
+        const uint64_t htp_need =
+            want_gpu ? 0 : llama_speculative::EstimateHtpMappedBytes(gguf_path, static_cast<uint64_t>(n_ctx));
+        if (htp_draft_dropped || want_gpu || htp_need > htp_budget)
+        {
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACppBuilder] HTP0 n_ubatch " << n_ubatch << " -> " << kHtpLargeModelUbatch
+                << " (draft dropped on HTP0: " << (htp_draft_dropped ? 1 : 0) << ", mapped estimate "
+                << (htp_need >> 20) << " MiB, budget " << (htp_budget >> 20) << " MiB = half of physical memory)"
+                << std::endl;
+            n_ubatch = kHtpLargeModelUbatch;
+        }
+    }
+    if (model_config_.is_speculative_reduced_ubatch() && n_ubatch > 1)
+    {
+        const int reduced = n_ubatch / 2;
+        My_Log{My_Log::Level::kWarning} << "[LLAMACppBuilder] reduced ubatch requested: n_ubatch " << n_ubatch
+                                      << " -> " << reduced << std::endl;
+        n_ubatch = reduced;
+    }
+    arg_strings.insert(arg_strings.end(), {"-b", std::to_string(n_batch), "-ub", std::to_string(n_ubatch)});
+    My_Log{My_Log::Level::kInfo} << "[LLAMACppBuilder] n_batch=" << n_batch << ", n_ubatch=" << n_ubatch
+                                  << (configured_n_batch > 0 || configured_n_ubatch > 0 ? " (from config llama block)" : " (defaults)")
+                                  << std::endl;
     if (device == "cpu")
     {
-        // CPU 路径：保持 mmap/repack/no-host 的 llama.cpp 官方默认值（已实测验证比强制关闭更快）。
+
         arg_strings.insert(arg_strings.end(), {"-ngl", "0"});
     }
-    else if (speculative_requested)
+    else if (!speculative_requested)
     {
-        // 投机解码分支严格对齐用户给定、且已用原生 llama-server.exe 在本机实测跑通的命令行：
-        // 只给 -ngl 99，既不带 --no-mmap/--no-repack/--no-host/-ub 1024，也不带 --device。
-        // 不带 --device 是关键：--device GPUOpenCL 会把可用后端设备裁剪成只剩 OpenCL GPU 一个，
-        // 而 dflash 的 target+draft 双 context 在 --fit 阶段需要 CPU 设备参与兜底（本机驱动的
-        // 大缓冲区模式实际为 OFF，超设备上限的 buffer 必须 fall back 到 host memory），裁剪掉
-        // CPU 设备后 14.6GB target 的分配无处可退，直接抛 std::bad_alloc。原生 llama-server.exe
-        // 的命令行同样没有 --device。
-        arg_strings.insert(arg_strings.end(), {
-            "-ngl", "99",
-        });
+        int n_gpu_layers = 99;
+        std::string tensor_split;
+        if (accelerators.size() > 1 || want_cpu_share)
+        {
+            std::vector<uint64_t> budgets;
+            for (const auto &name: accelerators)
+            {
+                budgets.push_back(llama_placement::WithMargin(
+                    name == "HTP0" ? llama_speculative::GetHtpBudgetBytes() : llama_speculative::GetGpuFreeBytes()));
+            }
+            const uint64_t need = llama_speculative::EstimateHtpMappedBytes(gguf_path, static_cast<uint64_t>(n_ctx));
+            const uint32_t n_layers = llama_speculative::ReadGgufBlockCount(gguf_path);
+            const bool budgets_known = need > 0 && n_layers > 0 &&
+                                       std::all_of(budgets.begin(), budgets.end(),
+                                                   [](uint64_t budget) { return budget > 0; });
+            if (budgets_known)
+            {
+                const llama_placement::Split split =
+                    llama_placement::ComputeSplit(budgets, need, n_layers, want_cpu_share);
+                n_gpu_layers = split.n_gpu_layers;
+                if (accelerators.size() > 1)
+                {
+                    for (const uint64_t share: split.shares)
+                    {
+                        tensor_split += (tensor_split.empty() ? "" : ",") +
+                                        std::to_string(std::max<uint64_t>(1, share >> 20));
+                    }
+                }
+                My_Log{My_Log::Level::kWarning}
+                    << "[LLAMACppBuilder] placement split: devices=" << accelerator_list
+                    << (want_cpu_share ? "+cpu" : "") << ", need_mib=" << (need >> 20)
+                    << ", ngl=" << n_gpu_layers << ", ts=" << (tensor_split.empty() ? "(default)" : tensor_split)
+                    << std::endl;
+            }
+            else
+            {
+                if (want_cpu_share && n_layers > 0)
+                {
+                    n_gpu_layers = std::max<int>(1, static_cast<int>(n_layers * 9 / 10));
+                }
+                My_Log{My_Log::Level::kWarning}
+                    << "[LLAMACppBuilder] device budgets unknown, using llama.cpp default split (ngl="
+                    << n_gpu_layers << ")" << std::endl;
+            }
+        }
+        arg_strings.insert(arg_strings.end(), {"--device", accelerator_list, "-ngl", std::to_string(n_gpu_layers)});
+        if (!tensor_split.empty())
+        {
+            arg_strings.insert(arg_strings.end(), {"-ts", tensor_split});
+        }
+        arg_strings.insert(arg_strings.end(), {"--load-mode", "none", "--no-repack", "--no-host"});
     }
-    else
+    else if (LlamaCppHasHtpDevice())
     {
-        // 非投机（现有全部单模型 GGUF）路径：保持历史 A/B 实测出的最快组合，本轮不改动。
-        arg_strings.insert(arg_strings.end(), {
-            "--device", "GPUOpenCL",
-            "-ngl", "99",
-            "--no-mmap",
-            "--no-repack",
-            "--no-host",
-            "-ub", "1024",
-        });
+        arg_strings.insert(arg_strings.end(), {"--device", "GPUOpenCL", "-devd", "GPUOpenCL"});
+    }
+    if (device != "cpu" && !want_npu)
+    {
+        const bool user_ot = std::any_of(configured_extra_args.begin(), configured_extra_args.end(),
+                                         [](const std::string &a) { return a == "-ot" || a == "--override-tensor"; });
+        if (speculative_requested && model_config_.is_speculative_full_gpu())
+        {
+            arg_strings.insert(arg_strings.end(), {"-ngl", "99"});
+        }
+        else if (speculative_requested && !user_ot && draft_config.spec_type.find("dflash") != std::string::npos)
+        {
+
+            const uint32_t block_count = llama_speculative::ReadGgufBlockCount(gguf_path);
+            const uint32_t cpu_layers = draft_config.ffn_cpu_layers >= 0
+                                            ? static_cast<uint32_t>(draft_config.ffn_cpu_layers)
+                                            : (plan ? plan->ffn_cpu_layers
+                                                    : llama_speculative::kDflashFfnCpuLayersDefault);
+            const std::string ot = llama_speculative::BuildDflashFfnCpuOverride(block_count, cpu_layers);
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACppBuilder] ffn cpu layers: " << cpu_layers
+                << (draft_config.ffn_cpu_layers >= 0 ? " (from config)" : " (default)")
+                << ", blocks=" << block_count << std::endl;
+            if (!ot.empty())
+            {
+                arg_strings.insert(arg_strings.end(), {"-ot", ot});
+            }
+        }
+    }
+    arg_strings.insert(arg_strings.end(), configured_extra_args.begin(), configured_extra_args.end());
+
+    {
+        std::string argv_dump;
+        for (const auto &s: arg_strings)
+        {
+            argv_dump += s + " ";
+        }
+        My_Log{} << "[LLAMACpp] ARGV: " << argv_dump << "\n";
     }
 
     std::vector<char *> argv;
@@ -1053,10 +2233,6 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
         argv.push_back(s.data());
     }
 
-    // 声明了 draft_model 的模型走 LLAMA_EXAMPLE_SERVER（与真实 llama-server.exe 入口
-    // tools/server/server.cpp 的 common_params_parse 调用完全一致），使 -md/--spec-type/
-    // --spec-draft-n-max/--spec-draft-p-min/-ngld 直接原生解析生效；不含该字段的模型继续走
-    // LLAMA_EXAMPLE_COMPLETION，零回归风险。
     common_params params;
     const enum llama_example example = speculative_requested ? LLAMA_EXAMPLE_SERVER : LLAMA_EXAMPLE_COMPLETION;
     if (!common_params_parse((int) argv.size(), argv.data(), params, example, nullptr))
@@ -1064,42 +2240,37 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
         throw std::runtime_error("common param parse failed");
     }
 
-    params.verbosity = 0;           // 禁用详细日志
+    params.verbosity = 0;
 
-    // 复刻原生 llama-server.exe 入口（tools/server/server.cpp:152-157）对 "auto" 槽位数的归一化：
-    // common_params_parser_init()（common/arg.cpp:1391-1400）只在 ex == LLAMA_EXAMPLE_SERVER 时把
-    // params.n_parallel 预置为 -1 表示 auto，真正把它变成合法值的代码在 llama-server 的 main() 里，
-    // 而不是在 common_params_parse() 内部。我们自己建 context、不经过那个 main()，因此这个 -1 会
-    // 原样流到 common_context_params_to_llama()（common/common.cpp:1723 `cparams.n_seq_max =
-    // params.n_parallel`）被隐式转成 uint32_t 4294967295，两条路径由此同源失败：CPU 路径撞上
-    // llama-context.cpp 的 `n_seq_max must be <= 256`（LLAMA_MAX_SEQ）早期校验直接抛异常；GPU 路径
-    // 没有等价早期校验，继续按这个天量序列数分配 KV/计算缓冲，抛 std::bad_alloc（表现为
-    // "the context is being destroyed" + "bad allocation"）。
-    // 非投机分支走 LLAMA_EXAMPLE_COMPLETION，n_parallel 保持默认 1，此处条件恒不成立，零回归。
-    // 取值不照搬原生的 4：原生那 4 是 llama-server 的并发请求槽位数，而本服务的一个
-    // LLAMACppContext 恒定只解码一条序列（seq_id 0）。而 n_seq_max 会同时放大 KV cache 与
-    // dflash 的 recurrent-state（rs）cache——实测取 4 时 rs cache 单块需 1995 MiB OpenCL buffer，
-    // 在多轮加载/切换后会撞上 Adreno 单 context 分配上限而失败（"failed to allocate buffer for
-    // rs cache"）。取 1 语义等价且显存占用降到 1/4，是本服务真实用法下的正确值。
-    // kv_unified 一并置 true，与原生保持一致：统一 KV 池语义在单序列下等价，且避免按序列分池。
     if (params.n_parallel < 0)
     {
         params.n_parallel = 1;
         params.kv_unified = true;
     }
 
-    // 线程数：运行时动态获取物理/逻辑核心数，替代旧的硬编码值 10，零配置适配不同机器
-    // （已通过专项测试确认：GPU 全量卸载场景下线程数在合理范围内影响很小，CPU 场景下
-    // 用满核心数是稳妥的默认策略）。
-    const auto hw_threads = static_cast<int32_t>(std::thread::hardware_concurrency());
-    params.cpuparams.n_threads = hw_threads > 0 ? hw_threads : 4;
-    params.cpuparams_batch.n_threads = params.cpuparams.n_threads;
+    const bool skip_thread_override = plan && plan->full_gpu && draft_config.n_threads <= 0 &&
+                                      draft_config.n_threads_batch <= 0;
+    if (skip_thread_override)
+    {
+        My_Log{My_Log::Level::kWarning}
+            << "[LLAMACppBuilder] -t/-tb not set: full GPU placement, no resident CPU weights"
+            << std::endl;
+    }
+    else
+    {
+        const auto hw_threads = static_cast<int32_t>(std::thread::hardware_concurrency());
+        params.cpuparams.n_threads = hw_threads > 0 ? hw_threads : 4;
+        if (speculative_requested && draft_config.n_threads > 0)
+        {
+            params.cpuparams.n_threads = draft_config.n_threads;
+        }
+        params.cpuparams_batch.n_threads = (speculative_requested && draft_config.n_threads_batch > 0)
+                                               ? draft_config.n_threads_batch
+                                               : params.cpuparams.n_threads;
+    }
 
-    // 生成配置：不设固定上限，交由 SetParams("size", ...) 驱动的 max_length_ 来控制输出长度上限。
     params.n_predict = -1;
 
-    // Harmony 格式使用 <|return|>/<|call|> 等特殊 token 作为解码时停止标记；special=false（默认值）
-    // 会让 common_token_to_piece() 对特殊 token 返回空串，导致 HarmonyProcessor 无法识别结束标记。
     params.special = true;
 
     if (speculative_requested)
@@ -1114,6 +2285,7 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
     }
 
     My_Log{} << "[LLAMACpp] Loaded params: device=" << device
+             << ", accelerators=" << (accelerator_list.empty() ? "none(cpu)" : accelerator_list)
              << ", n_ctx=" << params.n_ctx
              << ", n_gpu_layers=" << params.n_gpu_layers
              << ", no_extra_bufts=" << params.no_extra_bufts
@@ -1125,7 +2297,7 @@ LLAMACppBuilder::LLAMACppBuilder(const ModelInstanceConfig &config) :
              << ", kv_unified=" << params.kv_unified
              << "\n";
 
-    impl_ = new Impl{std::move(params)};
+    impl_ = new Impl{std::move(params), draft_flash_attn};
 }
 
 int LLAMACppBuilder::SetParams(const std::string &key, const std::string &value)
@@ -1142,13 +2314,13 @@ int LLAMACppBuilder::SetParams(const std::string &key, const std::string &value)
 bool LLAMACppBuilder::Query(const ModelInput &model_input, const Callback& callback,
                              PrefillHeartbeatCallback prefill_heartbeat)
 {
-    // 序列化所有 Query() 调用：llama_context 不是线程安全的，同一时刻只能有一个
-    // 推理在执行。安全检查（ContentSecurityInspector）、复杂度评估
-    // （TaskComplexityEvaluator）和正常推理都通过同一个模型句柄调用 Query()，
-    // 必须通过此锁保证互斥，防止并发调用 llama_decode 导致 KV cache 损坏崩溃。
 
-    // 检测锁竞争：等待超过 10ms 视为异常，记录警告
     auto t_lock_wait_start = std::chrono::steady_clock::now();
+    QueryScope query_scope{*this};
+    if (!query_scope.admitted())
+    {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(query_mutex_);
     int64_t lock_wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_lock_wait_start).count();
@@ -1157,10 +2329,31 @@ bool LLAMACppBuilder::Query(const ModelInput &model_input, const Callback& callb
         My_Log{My_Log::Level::kWarning}
             << "[LLAMACpp] query_mutex_ wait time: " << lock_wait_ms << "ms (lock contention detected)\n";
     }
+    if (query_scope.stopped())
+    {
+        My_Log{My_Log::Level::kWarning}
+            << "[LLAMACpp] Query cancelled: Stop() was issued while it was waiting for query_mutex_\n";
+        return false;
+    }
+    if (prefill_heartbeat && !prefill_heartbeat())
+        return false;
+
+    struct DoneGuard
+    {
+        Impl *impl;
+
+        ~DoneGuard()
+        {
+            {
+                std::lock_guard<std::mutex> lk(impl->m);
+                impl->done = true;
+            }
+            impl->cv.notify_all();
+        }
+    } done_guard{impl_};
 
     auto &prompt = model_input.text_;
 
-    // 检测查询类型（同时供本函数日志与 Impl::Query 内部日志复用，避免对同一个 prompt 重复扫描）
     const char *query_type_label;
     bool is_aux_inference;
     if (prompt.find("You are a security classifier") != std::string::npos)
@@ -1178,7 +2371,12 @@ bool LLAMACppBuilder::Query(const ModelInput &model_input, const Callback& callb
         query_type_label = "DESENSITIZE";
         is_aux_inference = true;
     }
-    // 使用 ModelInput 中由 ModelInputBuilder 预先检测并设置的 agent_type_ 字段
+    else if (prompt.find("You are a compression assistant") != std::string::npos)
+    {
+        query_type_label = "SUMMARIZATION";
+        is_aux_inference = true;
+    }
+
     else if (model_input.agent_type_ == "main")
     {
         query_type_label = "MAINAGENT_INFERENCE";
@@ -1204,103 +2402,175 @@ bool LLAMACppBuilder::Query(const ModelInput &model_input, const Callback& callb
     }
 
     std::string query_type_bracketed = std::string("[") + query_type_label + "]";
+    impl_->think_time_budget_s_ = model_input.think_time_budget_s_;
+    impl_->think_min_tokens_ = model_input.think_min_tokens_;
+    impl_->think_max_tokens_ = model_input.think_max_tokens_;
+    impl_->think_ctx_reserve_ = model_input.think_ctx_reserve_;
+    impl_->think_force_min_floor_ = model_input.think_force_min_floor_;
+    impl_->skip_checkpoint_save_ = model_input.skip_checkpoint_save_;
     bool result = impl_->Query(prompt, callback, prefill_heartbeat,
-                                query_type_bracketed.c_str(), is_aux_inference);
-    // Fix: 将 Impl 内部的 stopped_by_output_limit_ 状态传播到外部
+                                query_type_bracketed.c_str(), is_aux_inference,
+                                stop_epoch_, query_scope.epoch());
     stopped_by_output_limit_ = impl_->stopped_by_output_limit_;
+    stopped_by_repeat_guard_ = impl_->stopped_by_repeat_guard_;
     return result;
 }
 
 LLAMACppBuilder::~LLAMACppBuilder()
 {
+    MarkDestroying();
+    if (impl_)
+    {
+        std::unique_lock<std::mutex> lk(impl_->m);
+        if (!impl_->cv.wait_for(lk, std::chrono::seconds(6), [this]
+        { return impl_->done; }))
+        {
+            My_Log{My_Log::Level::kWarning}
+                << "[LLAMACpp] ~LLAMACppBuilder(): query did not finish within 6s after stop request" << std::endl;
+        }
+    }
+    WaitForIdle(8000);
     delete impl_;
     impl_ = nullptr;
 }
 
+void LLAMACppBuilder::SetPrefixCacheEnabled(bool enabled)
+{
+    g_llama_prefix_cache_enabled.store(enabled);
+}
+
+void LLAMACppBuilder::SetDegenerateRepeatGuardEnabled(bool enabled)
+{
+    g_degenerate_repeat_guard_enabled.store(enabled);
+}
+
+void LLAMACppBuilder::SetDegenerateRepeatGuardMaxPeriod(int max_period)
+{
+    g_degenerate_repeat_guard_max_period.store(max_period);
+}
+
+void LLAMACppBuilder::SetDegenerateRepeatGuardMinSpanBytes(int min_span_bytes)
+{
+    g_degenerate_repeat_guard_min_span_bytes.store(min_span_bytes);
+}
+
+void LLAMACppBuilder::SetPrefixHeadCheckpoints(int n, bool from_config)
+{
+    g_llama_prefix_head_checkpoints.store(n);
+    if (from_config)
+    {
+        g_llama_prefix_head_checkpoints_explicit.store(true);
+    }
+}
+
+bool LLAMACppBuilder::ApplyPlannedHeadCheckpoints(int n)
+{
+
+    if (g_llama_prefix_head_checkpoints_explicit.load())
+    {
+        return false;
+    }
+    g_llama_prefix_head_checkpoints.store(n);
+    return true;
+}
+
+bool LLAMACppBuilder::UsesCrossRequestPrefixCache() const
+{
+    return g_llama_prefix_cache_enabled.load();
+}
+
+void LLAMACppBuilder::ClearConversationState()
+{
+    std::lock_guard<std::mutex> lock(query_mutex_);
+    if (impl_)
+    {
+        impl_->ClearPrefixCache();
+    }
+}
+
+json LLAMACppBuilder::GetLastQueryTraceMetrics() const
+{
+    return impl_ ? impl_->GetLastQueryTraceMetrics() : json(nullptr);
+}
+
 bool LLAMACppBuilder::Stop()
 {
+    StopScope stop_scope{*this};
+    if (!stop_scope.admitted() || !impl_)
+    {
+        return true;
+    }
+    stop_epoch_.fetch_add(1);
     std::unique_lock<std::mutex> lk(impl_->m);
-    impl_->cv.wait(lk, [this]
-    { return impl_->done; });
+    if (!impl_->cv.wait_for(lk, std::chrono::seconds(6), [this]
+    { return impl_->done; }))
+    {
+        My_Log{My_Log::Level::kWarning}
+            << "[LLAMACpp] Stop(): query did not finish within 6s after stop request" << std::endl;
+    }
     return true;
 }
 
 json LLAMACppBuilder::HandleProfile()
 {
     json result;
-    
+
+    const json m = impl_ ? impl_->GetLastQueryTraceMetrics() : json(nullptr);
+    if (m.is_object())
+    {
+        int64_t ttft_ms = m.value("ttft_ms", (int64_t) 0);
+        result["time_to_first_token"] = FormatFixed2(ttft_ms > 0 ? ttft_ms / 1000.0 : 0.0);
+        result["token_generation_time"] = FormatFixed2(m.value("decode_ms", (int64_t) 0) / 1000.0);
+        result["prompt_processing_rate"] = FormatFixed2(m.value("prefill_tok_s", 0.0));
+        result["token_generation_rate"] = FormatFixed2(m.value("decode_tok_s", 0.0));
+        result["num_prompt_tokens"] = m.value("prompt_tokens", 0);
+        result["num_prefill_tokens"] = m.value("prefill_tokens", 0);
+        result["prefill_time"] = FormatFixed2(m.value("prefill_ms", (int64_t) 0) / 1000.0);
+        result["num_generated_tokens"] = m.value("gen_tokens", 0);
+        return result;
+    }
+
     if (impl_)
     {
+        std::unique_lock<std::mutex> query_lock(query_mutex_, std::try_to_lock);
+        if (!query_lock.owns_lock())
+        {
+            return result;
+        }
         llama_context *ctx = impl_->llama_init->context();
         if (!ctx)
         {
             return result;
         }
-        
-        // 从 llama.cpp 获取性能统计数据
+
         llama_perf_context_data perf_ctx = llama_perf_context(ctx);
-        
-        std::ostringstream oss;
-        
-        // time_to_first_token (prompt 处理时间,转换为秒)
-        oss << std::fixed << std::setprecision(2)
-            << perf_ctx.t_p_eval_ms / 1000.0;
-        result["time_to_first_token"] = oss.str();
-        
-        // token_generation_time (生成时间,转换为秒)
-        oss.str("");
-        oss << std::fixed << std::setprecision(2)
-            << perf_ctx.t_eval_ms / 1000.0;
-        result["token_generation_time"] = oss.str();
-        
-        // prompt_processing_rate (tokens/秒)
-        oss.str("");
-        oss << std::fixed << std::setprecision(2);
-        if (perf_ctx.t_p_eval_ms > 0)
-        {
-            oss << (perf_ctx.n_p_eval * 1000.0) / perf_ctx.t_p_eval_ms;
-        }
-        else
-        {
-            oss << 0.0;
-        }
-        result["prompt_processing_rate"] = oss.str();
-        
-        // token_generation_rate (tokens/秒)
-        oss.str("");
-        oss << std::fixed << std::setprecision(2);
-        if (perf_ctx.t_eval_ms > 0)
-        {
-            oss << (perf_ctx.n_eval * 1000.0) / perf_ctx.t_eval_ms;
-        }
-        else
-        {
-            oss << 0.0;
-        }
-        result["token_generation_rate"] = oss.str();
-        
-        // integer values
+
+        result["time_to_first_token"] = FormatFixed2(perf_ctx.t_p_eval_ms / 1000.0);
+
+        result["token_generation_time"] = FormatFixed2(perf_ctx.t_eval_ms / 1000.0);
+
+        result["prompt_processing_rate"] = FormatFixed2(
+                perf_ctx.t_p_eval_ms > 0 ? (perf_ctx.n_p_eval * 1000.0) / perf_ctx.t_p_eval_ms : 0.0);
+
+        result["token_generation_rate"] = FormatFixed2(
+                perf_ctx.t_eval_ms > 0 ? (perf_ctx.n_eval * 1000.0) / perf_ctx.t_eval_ms : 0.0);
+
         result["num_prompt_tokens"] = perf_ctx.n_p_eval;
         result["num_generated_tokens"] = perf_ctx.n_eval;
     }
-    
+
     return result;
 }
 
 size_t LLAMACppBuilder::TokenLength(const std::string &text)
 {
-    // 对输入文本进行 tokenize，并返回 token 数。
-    // 注意：embd_inp 是对话/推理过程中的输入缓冲，和外部传入 text 无关。
-    // 这里必须基于当前模型/上下文的 vocab 来做编码。
+    std::lock_guard<std::mutex> lock(query_mutex_);
     llama_context *ctx = impl_->llama_init->context();
     if (ctx == nullptr)
     {
         return 0;
     }
 
-    // common_tokenize 会基于 ctx 的 vocab 进行编码。
-    // add_special=false: 不额外添加 BOS/EOS 等特殊 token（仅统计 text 自身的编码长度）
-    // parse_special=true: 允许文本中包含类似 <|...|> 这类特殊 token 时按 token 解析
     const auto tokens = common_tokenize(ctx, text, /* add_special = */ false, /* parse_special = */ true);
     return tokens.size();
 }

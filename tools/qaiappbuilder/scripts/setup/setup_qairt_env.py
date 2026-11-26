@@ -61,6 +61,19 @@ def _load_default_qairt_version() -> str:
         return json.load(fh)["qairt_version"]
 
 
+def _appbuilder_version(qairt_version: str) -> str:
+    """``qai_appbuilder`` release matching a QAIRT version: its first three numeric parts.
+
+    ``2.51.40.260930`` -> ``2.51.40``. The wheel is versioned and released with the
+    SDK (https://github.com/qualcomm/qai-appbuilder/releases), so it must follow
+    ``qairt_release.json`` instead of being pinned separately.
+    """
+    m = re.match(r"^(\d+\.\d+\.\d+)", qairt_version)
+    if not m:
+        raise ValueError(f"qairt_version {qairt_version!r} is not A.B.C[.build]")
+    return m.group(1)
+
+
 _DEFAULT_QAIRT_VERSION = _load_default_qairt_version()
 
 # Default QAIRT SDK version — override via env var QAIRT_VERSION or --sdk-version CLI arg
@@ -197,27 +210,13 @@ def _resolve_venv(root, venv_name):
     except Exception:
         pass
 
-    userprofile = os.environ.get("USERPROFILE", "")
-    if userprofile:
-        candidates.append(
-            Path(userprofile)
-            / "AppData"
-            / "Local"
-            / "QAIModelBuilder"
-            / "envs"
-            / venv_name
-        )
-    local_app_data = os.environ.get("LOCALAPPDATA", "")
-    if local_app_data:
-        candidates.append(
-            Path(local_app_data) / "QAIModelBuilder" / "envs" / venv_name
-        )
+    # The venvs live in <root>/envs on every platform (Setup.bat / _setup_env.bat create them there).
     candidates.append(Path(root) / "envs" / venv_name)
 
     for candidate in candidates:
         if _python_exe(candidate).exists():
             return candidate
-    return candidates[0]
+    return candidates[-1]
 
 
 def _venv_310_path(root):
@@ -442,7 +441,11 @@ def check_qairt_sdk(sdk_root=None):
 
 
 def check_vs2022(verbose=True):
-    """Check VS 2022 Community with ARM64 support."""
+    """Check VS 2022 Community with ARM64 support.
+
+    NOT called by verify_all()/check_all_json() any more: Visual Studio is not required (only the
+    DLC flow is supported). Kept only for manual use / the legacy DLL flow.
+    """
     if _detect_platform() != "windows":
         _print_info("[SKIP] Visual Studio not applicable on Linux")
         return True
@@ -613,24 +616,12 @@ def gen_config(root, sdk_root=None, host_arch=None):
         # rather than proceed with a bogus config.
         sys.exit(1)
 
-    # Detect actual VS vcvarsall path
-    vcvarsall = VS_VCVARSALL
-    vc_targets = VS_VC_TARGETS + "\\"
+    # Visual Studio is NOT used (only the DLC flow is supported, which needs no compiler), so
+    # these keys are written empty. They are kept in the JSON for backward compatibility with
+    # readers that do cfg.get("vs_vcvarsall", "") etc.
+    vcvarsall = ""
+    vc_targets = ""
     vs_cmake_path = ""
-
-    # Check if VS is installed at a different path via vswhere
-    if Path(VSWHERE).exists():
-        ok, out, _ = _run(f'"{VSWHERE}" -latest -property installationPath')
-        if ok and out:
-            vs_path = out.strip()
-            candidate_vcvarsall = os.path.join(vs_path, "VC", "Auxiliary", "Build", "vcvarsall.bat")
-            # Auto-detect VC targets version (v170, v180, etc.) instead of hardcoding
-            candidate_vc_targets = _detect_vc_targets_path(vs_path)
-            if os.path.exists(candidate_vcvarsall):
-                vcvarsall = candidate_vcvarsall
-                vc_targets = candidate_vc_targets
-            # Detect VS-bundled cmake (needed when system cmake is too old for this VS version)
-            vs_cmake_path = _detect_vs_cmake_path(vs_path)
 
     # By here the pinned SDK exists on disk (else we exited above), so its
     # directory name is the authoritative installed version.
@@ -904,38 +895,6 @@ def install_inference_deps(root):
             _print_err(f"uv.exe not found: {uv}")
             return False
 
-    # ── Local ARM64 wheels (Windows ARM64 only) ──────────────────────────────
-    # Not on PyPI for win_arm64, so vendored. Windows x64 skips this block and
-    # resolves every dependency (opencv, qai-appbuilder, etc.) from PyPI.
-    if _detect_platform() != "linux" and _detect_arch() == "aarch64":
-        whl_dir = root / "vendor" / "whl"
-        arm64_local_wheels = [
-            # (whl_filename,                                                import_name)
-            ("numpy-2.3.1-cp313-cp313-win_arm64.whl",                      "numpy"),
-            ("opencv_python_headless-4.10.0.84-cp313-cp313-win_arm64.whl", "cv2"),
-            ("MarkupSafe-2.1.5-cp313-cp313-win_arm64.whl",                 "markupsafe"),
-            ("pyclipper-1.4.0-cp313-cp313-win_arm64.whl",                  "pyclipper"),
-            ("soundfile-0.13.1-cp313-cp313-win_arm64.whl",                  "soundfile"),
-            ("kaldi_native_fbank-1.22.3-cp313-cp313-win_arm64.whl",         "kaldi_native_fbank"),
-        ]
-        local_import_names = [imp for _, imp in arm64_local_wheels]
-        available_local = _batch_check_imports(python, local_import_names)
-        for whl_file, import_name in arm64_local_wheels:
-            if import_name in available_local:
-                _print_ok(f"{whl_file} already installed")
-                continue
-            whl_path = whl_dir / whl_file
-            if not whl_path.exists():
-                _print_warn(f"Local ARM64 wheel not found: {whl_path} — skipping")
-                continue
-            print(f"[INFO] Installing {whl_file} (local ARM64 wheel)...")
-            ok, _, err = _run(f'"{uv}" pip install "{whl_path}" --python "{python}"', capture=False)
-            if not ok:
-                _print_err(f"Failed to install {whl_file}: {err}")
-                print(f"[WARN] Skipping {whl_file} (non-fatal)")
-                continue
-            _print_ok(f"{whl_file} installed")
-
     # Common inference + post-processing libraries for ARM64 .venv
     # Format: (pip_spec, import_name, use_torch_index)
     # use_torch_index=True for torch/torchvision when ARM64 Windows wheels are needed.
@@ -992,16 +951,25 @@ def install_inference_deps(root):
             ("scipy<1.15",                  "scipy",            False),
             ("numpy==1.26.4",               "numpy",            False),
             # ── QAI AppBuilder (Linux aarch64 wheel on PyPI) ──────────────────────────────────
-            ("qai-appbuilder==2.48.40",     "qai_appbuilder",   False),
+            (f"qai-appbuilder=={_appbuilder_version(_DEFAULT_QAIRT_VERSION)}", "qai_appbuilder", False),
         ]
     elif _detect_arch() == "aarch64":
         packages = [
             # ── Image processing ──────────────────────────────────────────────
             ("Pillow",          "PIL",          False),
-            # opencv-python: installed from vendor/whl/ (ARM64 local wheel), not PyPI
+            # opencv / MarkupSafe / soundfile / kaldi-native-fbank used to come from
+            # vendor/whl/ (vendor-deps.7z). PyPI has native cp313 win_arm64 wheels for all
+            # of them now, so they install like on x64. (pyclipper is no longer installed:
+            # nothing in this repo imports it, and PyPI has no win_arm64 wheel.)
+            ("opencv-python-headless", "cv2",   False),
             # ── Numerical / data ──────────────────────────────────────────────
             ("numpy",           "numpy",        False),
             ("scipy",           "scipy",        False),
+            # ── Pack post-processing deps ───────────────────────────────────
+            ("MarkupSafe",          "markupsafe",         False),
+            # >=0.14.0: 0.13.1 on PyPI is the generic wheel without libsndfile.
+            ("soundfile>=0.14.0",   "soundfile",          False),
+            ("kaldi-native-fbank",  "kaldi_native_fbank", False),
             # ── Visualization / utilities ─────────────────────────────────────
             ("matplotlib",      "matplotlib",   False),
             ("tqdm",            "tqdm",         False),
@@ -1027,8 +995,8 @@ def install_inference_deps(root):
         # Everything resolves from PyPI (no vendored win_arm64 wheels). CPU
         # inference backend: standard onnxruntime (QnnCpu via .dlc), qai-appbuilder
         # x64 wheel, and torch/torchvision x64 wheels (published on PyPI — NO
-        # --index-url). opencv + the deps arm64 vendored (markupsafe/pyclipper/
-        # soundfile/kaldi_native_fbank) are all available on PyPI for x64.
+        # --index-url). opencv + markupsafe/pyclipper/soundfile/kaldi_native_fbank
+        # are all available on PyPI for x64.
         packages = [
             # ── Image processing ──────────────────────────────────────────────
             ("Pillow",                  "PIL",          False),
@@ -1041,7 +1009,7 @@ def install_inference_deps(root):
             ("tqdm",                    "tqdm",         False),
             ("pyyaml",                  "yaml",         False),
             ("requests",                "requests",     False),
-            # ── Pack post-processing deps (vendored on arm64, PyPI on x64) ─────
+            # ── Pack post-processing deps ───────────────────────────────────────
             ("MarkupSafe",              "markupsafe",   False),
             ("pyclipper",               "pyclipper",    False),
             ("soundfile",               "soundfile",    False),
@@ -1060,12 +1028,32 @@ def install_inference_deps(root):
     import_names = [imp for _, imp, _ in packages]
     available = _batch_check_imports(python, import_names)
 
+    # Build the install jobs. Every package that comes from the PyTorch index
+    # (torch + torchvision) is merged into ONE job at the position of the first
+    # one: installed one by one, `torch` resolves to the newest release and
+    # `torchvision` then pins an older torch, so uv installs and then replaces
+    # torch (a wasted ~70 MB download + install). A single resolve picks a
+    # matching pair at once. Order is kept (torch still precedes ultralytics).
+    jobs = []
+    torch_job = None
     for pip_spec, import_name, use_torch_index in packages:
         if import_name in available:
             _print_ok(f"{pip_spec} already installed")
             continue
+        if use_torch_index:
+            if torch_job is None:
+                torch_job = {"specs": [], "torch": True}
+                jobs.append(torch_job)
+            torch_job["specs"].append(pip_spec)
+        else:
+            jobs.append({"specs": [pip_spec], "torch": False})
 
-        print(f"[INFO] Installing {pip_spec}...")
+    for job in jobs:
+        use_torch_index = job["torch"]
+        label = " + ".join(job["specs"])
+        pip_spec = " ".join(f'"{s}"' for s in job["specs"])  # ready to splice into a command line
+
+        print(f"[INFO] Installing {label}...")
         # Build index URL for torch/torchvision
         if use_torch_index:
             if _detect_platform() == "linux":
@@ -1081,7 +1069,7 @@ def install_inference_deps(root):
             # cuda-toolkit etc.) that PyPI's aarch64 torch may include.
             # If the CPU index has no aarch64 wheel, fall back to PyPI and warn.
             install_cmd = (
-                f'"{python}" -m pip install "{pip_spec}" '
+                f'"{python}" -m pip install {pip_spec} '
                 f'--index-url {_torch_index}'
             )
             print(f"[DEBUG] cmd (pip, CPU index): {install_cmd}")
@@ -1089,63 +1077,67 @@ def install_inference_deps(root):
             print(f"[DEBUG] returncode ok={ok}")
             if not ok:
                 _print_warn(
-                    f"CPU index has no wheel for {pip_spec}; "
+                    f"CPU index has no wheel for {label}; "
                     "falling back to PyPI (may install CUDA version on aarch64)"
                 )
-                fallback_cmd = f'"{python}" -m pip install "{pip_spec}"'
+                fallback_cmd = f'"{python}" -m pip install {pip_spec}'
                 print(f"[DEBUG] fallback cmd: {fallback_cmd}")
                 ok, out, err = _run(fallback_cmd, capture=False)
                 print(f"[DEBUG] returncode ok={ok}")
                 if not ok:
-                    _print_err(f"Failed to install {pip_spec} (non-fatal)")
-                    print(f"[WARN] Skipping {pip_spec} (non-fatal)")
+                    _print_err(f"Failed to install {label} (non-fatal)")
+                    print(f"[WARN] Skipping {label} (non-fatal)")
                     continue
         elif uv:
             # Prefer uv (faster) for non-Linux or non-torch packages
             if _torch_index:
                 install_cmd = (
-                    f'"{uv}" pip install "{pip_spec}" '
+                    f'"{uv}" pip install {pip_spec} '
                     f'--python "{python}" '
-                    f'--index-url {_torch_index} '
-                    f'-v'
+                    f'--index-url {_torch_index}'
                 )
             else:
-                install_cmd = f'"{uv}" pip install "{pip_spec}" --python "{python}"'
+                install_cmd = f'"{uv}" pip install {pip_spec} --python "{python}"'
             print(f"[DEBUG] cmd: {install_cmd}")
             ok, out, err = _run(install_cmd, capture=False)
             print(f"[DEBUG] returncode ok={ok}")
             if not ok:
-                _print_warn(f"uv failed for {pip_spec}, retrying with pip...")
+                _print_warn(f"uv failed for {label}, retrying with pip...")
                 if _torch_index:
-                    _pip_cmd = f'"{python}" -m pip install "{pip_spec}" --index-url {_torch_index}'
+                    _pip_cmd = f'"{python}" -m pip install {pip_spec} --index-url {_torch_index}'
                 else:
-                    _pip_cmd = f'"{python}" -m pip install "{pip_spec}"'
+                    _pip_cmd = f'"{python}" -m pip install {pip_spec}'
                 print(f"[DEBUG] pip retry cmd: {_pip_cmd}")
                 ok, _, _ = _run(_pip_cmd, capture=False)
                 if not ok:
-                    _print_err(f"Failed to install {pip_spec} (uv + pip both failed)")
-                    print(f"[WARN] Skipping {pip_spec} (non-fatal)")
+                    _print_err(f"Failed to install {label} (uv + pip both failed)")
+                    print(f"[WARN] Skipping {label} (non-fatal)")
                     continue
         else:
             # pip fallback (uv not available)
             if _torch_index:
-                install_cmd = f'"{python}" -m pip install "{pip_spec}" --index-url {_torch_index}'
+                install_cmd = f'"{python}" -m pip install {pip_spec} --index-url {_torch_index}'
             else:
-                install_cmd = f'"{python}" -m pip install "{pip_spec}"'
+                install_cmd = f'"{python}" -m pip install {pip_spec}'
             print(f"[DEBUG] pip cmd: {install_cmd}")
             ok, out, err = _run(install_cmd, capture=False)
             print(f"[DEBUG] returncode ok={ok}")
             if not ok:
-                _print_err(f"Failed to install {pip_spec}")
-                print(f"[WARN] Skipping {pip_spec} (non-fatal)")
+                _print_err(f"Failed to install {label}")
+                print(f"[WARN] Skipping {label} (non-fatal)")
                 continue
-        _print_ok(f"{pip_spec} installed")
+        _print_ok(f"{label} installed")
 
     # Auto-chain App Builder Pack dependency aggregation. Done here (rather
     # than from a separate .bat step) so the install flow — Setup.bat Step 8,
     # which only invokes `--install-inference-deps` — automatically gets
     # the merged Pack deps without any .bat edits. The aggregator is
     # best-effort and never fails this function.
+    # _setup_env.bat --builder sets QAI_SKIP_PACK_DEPS=1: there Pack deps are a
+    # separate opt-in (--with-apps), so the builder must not pull them in.
+    if os.environ.get("QAI_SKIP_PACK_DEPS") == "1":
+        _print_info("App Builder Pack deps skipped (QAI_SKIP_PACK_DEPS=1; use --with-apps).")
+        return True
     try:
         install_app_builder_deps(root)
     except Exception as e:  # noqa: BLE001 — never let aggregation crash setup
@@ -1211,15 +1203,12 @@ def verify_all(root, sdk_root=None):
     print(f"\n[2] QAIRT SDK {QAIRT_SDK_VERSION}:")
     results["qairt_sdk"] = check_qairt_sdk(sdk_root)
 
-    _vs_arch_label = "ARM64" if _detect_arch() == "aarch64" else "x64"
-    print(f"\n[3] VS 2022 Community ({_vs_arch_label} compilation):")
-    results["vs2022"] = check_vs2022()
-
+    # Visual Studio is NOT checked: the supported DLC flow (ONNX -> DLC -> .bin) needs no compiler.
     _venv_arch_label = "ARM64" if _detect_arch() == "aarch64" else "x64"
-    print(f"\n[4] qai_appbuilder in {_venv_arch_label} .venv (for inference):")
+    print(f"\n[3] qai_appbuilder in {_venv_arch_label} .venv (for inference):")
     results["qai_appbuilder"] = check_qai_appbuilder(root)
 
-    print("\n[5] Inference dependencies (Pillow, numpy):")
+    print("\n[4] Inference dependencies (Pillow, numpy):")
     results["inference_deps"] = check_inference_deps(root)
 
     print("\n" + "=" * 60)
@@ -1341,16 +1330,10 @@ def check_all_json(root, sdk_root=None):
             "exists": _exists(_python_exe(venv_arm64)),
         },
         "qairt_sdk": _inspect_qairt_sdk(sdk),
-        "vs2022": (
-            {
-                "vcvarsall": VS_VCVARSALL,
-                "vcvarsall_exists": _exists(VS_VCVARSALL),
-                "arm64_platform": VS_ARM64_PLATFORM,
-                "arm64_platform_exists": _exists(VS_ARM64_PLATFORM),
-            }
-            if _detect_platform() == "windows"
-            else {"applicable": False, "reason": "Visual Studio is Windows-only"}
-        ),
+        "vs2022": {
+            "applicable": False,
+            "reason": "not required: only the DLC flow is supported (no compiler needed)",
+        },
         "config": {
             "path": str(_config_path(root)),
             "exists": _exists(_config_path(root)),

@@ -17,10 +17,12 @@
 
 import type { MessageSchema } from "./schema";
 import aiCoding from "./zh-CN/aiCoding";
+import aiHubDevice from "./zh-CN/aiHubDevice";
 import app from "./zh-CN/app";
 import appBuilder from "./zh-CN/appBuilder";
 import appConfig from "./zh-CN/appConfig";
 import auth from "./zh-CN/auth";
+import builderEnv from "./zh-CN/builderEnv";
 import channels from "./zh-CN/channels";
 import chat from "./zh-CN/chat";
 import chatErrors from "./zh-CN/chatErrors";
@@ -85,10 +87,12 @@ import userMessageJump from "./zh-CN/userMessageJump";
 
 const zh_CN: MessageSchema = {
   aiCoding,
+  aiHubDevice,
   app,
   appBuilder,
   appConfig,
   auth,
+  builderEnv,
   channels,
   chat,
   chatErrors,

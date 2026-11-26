@@ -7,6 +7,7 @@
 //==============================================================================
 
 #include <inttypes.h>
+#include <atomic>
 
 #include <cstring>
 #include <fstream>
@@ -47,15 +48,28 @@ static const int sg_lowLatency    = 100;   // This will limit sleep modes availa
 static const int sg_highLatency   = 2000;
 static std::set<uint32_t> sg_powerConfigIds = {};
 
+// Externs from LibAppBuilder.cpp for deferred perf profile support.
+extern std::mutex sg_perf_mutex;
+extern std::string sg_perf_profile_value;
+extern bool sg_perf_global;
+extern QnnHtpDevice_Infrastructure_t *gs_htpInfra;
+
 uint32_t getPowerConfigId() {
+  std::lock_guard<std::mutex> lock(sg_perf_mutex);
   if (sg_powerConfigIds.size() > 0) {
     return *sg_powerConfigIds.begin();
   }
   return 1;
 }
 
-std::vector<uint32_t> getAllPowerConfigIds() {
+// Caller must already hold sg_perf_mutex (defined in LibAppBuilder.cpp, extern above).
+std::vector<uint32_t> getAllPowerConfigIdsLocked() {
   return {sg_powerConfigIds.begin(), sg_powerConfigIds.end()};
+}
+
+std::vector<uint32_t> getAllPowerConfigIds() {
+  std::lock_guard<std::mutex> lock(sg_perf_mutex);
+  return getAllPowerConfigIdsLocked();
 }
 
 
@@ -2138,7 +2152,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
       }
     }
 
-    QNN_WARN("share memory size(%zu) is enough for inputs. required=%zu bytes, graphIdx=%zu",
+    QNN_DEBUG("share memory size(%zu) is enough for inputs. required=%zu bytes, graphIdx=%zu",
     share_memory_size, requiredInputBytesTotal, graphIdx);
   }
 
@@ -2165,10 +2179,6 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
           QNN_DEBUG("Successfully populated input tensors for graphIdx: %d", graphIdx);
           Qnn_ErrorHandle_t executeStatus = QNN_GRAPH_NO_ERROR;
 
-          if (!m_isGpu && false == m_runInCpu && "default" != perfProfile && false == boostPerformance(m_perfInfra, perfProfile, m_powerConfigIds)) {
-            QNN_ERROR("Performance boost failure");
-          }
-
           executeStatus =
               m_qnnFunctionPointers.qnnInterface.graphExecute(graphInfo.graph,
                                                               inputs,
@@ -2178,8 +2188,18 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
                                                               m_profileBackendHandle,
                                                               nullptr);
 
-          if (!m_isGpu && false == m_runInCpu && "default" != perfProfile && false == resetPerformance(m_perfInfra, m_powerConfigIds)) {
-            QNN_ERROR("Performance reset failure");
+          // The per-call perf profile is ignored: boost/reset around a single graphExecute costs
+          // 4 synchronous RPCs, cannot reach full clock in time, and its reset overwrites a held
+          // SetPerfProfileGlobal(). Use SetPerfProfileGlobal()/RelPerfProfileGlobal() for the whole
+          // task instead. Say so once per process, so code written for the released behaviour
+          // does not lose its speed-up silently.
+          if ("default" != perfProfile) {
+            static std::atomic<bool> s_warned{false};
+            if (!s_warned.exchange(true)) {
+              QNN_WARN("Inference(perf_profile='%s') is ignored; "
+                       "use PerfProfile.SetPerfProfileGlobal() after loading the model.",
+                       perfProfile.c_str());
+            }
           }
 
           if (ProfilingLevel::OFF != m_profilingLevel) {
@@ -2238,7 +2258,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
                 }
               }
 
-              QNN_WARN("share memory size(%zu) is enough for outputs. required=%zu bytes, graphIdx=%zu", share_memory_size, requiredBytesTotal, graphIdx);
+              QNN_DEBUG("share memory size(%zu) is enough for outputs. required=%zu bytes, graphIdx=%zu", share_memory_size, requiredBytesTotal, graphIdx);
             }
 
             // populate output buffer directly
@@ -2416,10 +2436,33 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::initializePerformance() {
             return StatusCode::FAILURE;
         }
         m_powerConfigIds.push_back(cfgId);
-        sg_powerConfigIds.insert(cfgId);
     }
     m_powerConfigId = m_powerConfigIds.front();
     m_isPerformanceInitialized = true;
+
+    // Publish power-config-ids and apply any pending global perf profile
+    // under the same lock to avoid races with concurrent Set/Rel calls.
+    {
+        std::lock_guard<std::mutex> lock(sg_perf_mutex);
+        // Cache the HTP infrastructure together with the ids, unconditionally: Set/Rel
+        // must not query it later through sg_qnnInterface, which is overwritten by every
+        // model load and points at the CPU/GPU backend once such a model is loaded
+        // (their deviceGetInfrastructure returns QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE).
+        // Invariant: sg_powerConfigIds non-empty => gs_htpInfra != nullptr.
+        if (nullptr == gs_htpInfra) {
+            gs_htpInfra = htpInfra;
+        }
+        for (uint32_t cfgId : m_powerConfigIds) {
+            sg_powerConfigIds.insert(cfgId);
+        }
+        if (sg_perf_global && !sg_perf_profile_value.empty()) {
+            if (boostPerformance(m_perfInfra, sg_perf_profile_value, m_powerConfigIds)) {
+                QNN_INFO("Applied global perf profile '%s' to newly initialized context.\n",
+                         sg_perf_profile_value.c_str());
+            }
+        }
+    }
+
     return StatusCode::SUCCESS;
 }
 
@@ -2428,6 +2471,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::destroyPerformance() {
         return StatusCode::SUCCESS;
 
     StatusCode result = StatusCode::SUCCESS;
+    std::lock_guard<std::mutex> lock(sg_perf_mutex);
     for (uint32_t cfgId : m_powerConfigIds) {
         const auto status = m_perfInfra.destroyPowerConfigId(cfgId);
         // Treat the opaque id as consumed regardless of backend status; retrying
@@ -2437,6 +2481,14 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::destroyPerformance() {
             QNN_ERROR("Failure in destroyPowerConfigId() for contextId=%u", cfgId);
             result = StatusCode::FAILURE;
         }
+    }
+    // No HTP context is left in this process: drop the cached infrastructure. It was handed
+    // out for a context that no longer exists, and nothing guarantees it outlives that
+    // context (the shared device handle is only kept alive by AISW-149462, see freeDevice()).
+    // Set/Rel return early while the ids are empty, and the next HTP context re-caches it in
+    // initializePerformance, so an old pointer is never combined with a new context's ids.
+    if (sg_powerConfigIds.empty()) {
+        gs_htpInfra = nullptr;
     }
     m_powerConfigIds.clear();
     m_isPerformanceInitialized = false;

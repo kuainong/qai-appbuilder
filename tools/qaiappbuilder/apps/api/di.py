@@ -57,8 +57,10 @@ from qai.platform.ids import IdGenerator, UlidGenerator
 from qai.platform.persistence import Database
 from qai.platform.persistence.secrets import SecretStore, build_secret_store
 from qai.platform.process import prepend_bundled_paths_to_process
+from qai.platform.web_automation.browsers_path import configure_browsers_path
 from qai.platform.time import Clock, SystemClock
 
+from ._aihub_di import AiHubServices, build_aihub_services
 from ._ai_coding_di import AiCodingServices, build_ai_coding_services
 from ._app_builder_di import AppBuilderServices, build_app_builder_services
 from ._app_builder_model_builder_bridge import (
@@ -142,6 +144,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from qai.app_builder.infrastructure import StickyWorkerHost
     from qai.platform.package_mutation import PackageMutationLock
     from qai.platform.qairt_switch.service import QairtSwitchService
+    from qai.platform.builder_env import BuilderEnvService
 
 
 @dataclass(slots=True)
@@ -183,6 +186,7 @@ class Container:
     # AGENTS.md §3.1 permits tail-append.
     remote_deploy: RemoteDeployServices = field(init=False)
     model_runtime: ModelRuntimeServices = field(init=False)
+    aihub: AiHubServices = field(init=False)
     # Tail-appended (S9 close): ``model_builder`` context wires the
     # ModelBuilder -> AppBuilder Pack export pipeline; the
     # ``auto_export_bridge`` is the cross-context join consumed by
@@ -272,6 +276,12 @@ class Container:
     qairt_switch_service: "QairtSwitchService | None" = field(
         init=False, default=None
     )
+    # Tail-appended (model-conversion environment): the user-triggered background
+    # installer for the x64 py3.10 converter venv + QAIRT SDK
+    # (``qai.platform.builder_env.BuilderEnvService``). Deliberately NOT gated on
+    # ``qairt_env.json`` (that file is what the install creates). ``None`` only in
+    # stripped-down test containers; the routes then answer 404 ``builder_env.unavailable``.
+    builder_env_service: "BuilderEnvService | None" = field(init=False, default=None)
 
     @classmethod
     def build(cls, *, settings: Settings, repo_root: Path) -> Container:
@@ -287,6 +297,9 @@ class Container:
         # one mutation makes bare-name commands (``uvx`` / ``npx`` / …) resolve to
         # our copy first — the generic fix, not a per-spawn-site patch.
         prepend_bundled_paths_to_process(data_paths.root, repo_root=repo_root)
+        # Same idea for Playwright: setup installs Chromium into <repo_root>/envs/ms-playwright (removed with the app),
+        # and the Playwright driver started later finds it through PLAYWRIGHT_BROWSERS_PATH.
+        configure_browsers_path(repo_root)
 
         database = Database(path=data_paths.db_path())
         secret_store = build_secret_store(data_paths=data_paths, prefer="auto")
@@ -447,6 +460,7 @@ class Container:
         self.channels = build_channels_services(self)
         self.user_prefs = build_user_prefs_services(self)
         self.model_runtime = build_model_runtime_services(self)
+        self.aihub = build_aihub_services(self)
         # background_process platform module — wired last in phase 2 so it
         # sees the fully-built events bus (publishes update/delete envelopes)
         # and the canonical ``data_paths.root``.  Nothing in phase 2 depends
@@ -534,6 +548,39 @@ class Container:
         # switch HTTP route then surfaces a clear "feature unavailable"
         # response rather than crashing.
         self.qairt_switch_service = _build_qairt_switch_service(self)
+        self.builder_env_service = _build_builder_env_service(self)
+
+
+def _build_builder_env_service(container: "Container") -> "BuilderEnvService | None":
+    """Build the model-conversion environment installer service.
+
+    Runs ``scripts/setup/install_builder_env.py`` (stdlib only) with the server's own
+    interpreter. No ``qairt_env.json`` precondition: the install creates it.
+    """
+    import sys
+
+    from qai.platform.builder_env import BuilderEnvService
+    from qai.platform.process import current_arch
+
+    try:
+        arch = "arm64" if current_arch() == "arm64" else "x64"
+    except Exception:  # noqa: BLE001 -- unknown arch must not break startup
+        arch = "x64"
+    # The user may have forced the arch at setup time (x64 build on an ARM64 PC).
+    host_arch_file = container.data_paths.root / "config" / "host_arch"
+    try:
+        forced = host_arch_file.read_text(encoding="utf-8").strip().lower()
+        if forced in ("x64", "arm64"):
+            arch = forced
+    except OSError:
+        pass
+    return BuilderEnvService(
+        script_path=container.repo_root / "scripts" / "setup" / "install_builder_env.py",
+        python_exe=Path(sys.executable),
+        app_root=container.repo_root,
+        arch=arch,
+        log_dir=container.data_paths.audit_dir / "builder_env",
+    )
 
 
 def _build_qairt_switch_service(

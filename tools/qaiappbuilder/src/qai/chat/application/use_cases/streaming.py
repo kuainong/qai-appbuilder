@@ -45,10 +45,13 @@ Multi-tab semantics:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import contextlib
 import json
 import math
+import platform
 import re
+import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from pathlib import Path
@@ -210,6 +213,7 @@ from qai.chat.application.use_cases._streaming_helpers import (
     classify_error_frame as _classify_error_frame_fn,
     compute_turn_warning_threshold as _compute_turn_warning_threshold_fn,
     detect_effective_mode as _detect_effective_mode_fn,
+    failed_invocation_text as _failed_invocation_text,
     rebuild_history_wire_messages as _rebuild_history_wire_messages,
     repair_orphan_tool_messages as _repair_orphan_tool_messages,
     wire_to_structured_messages as _wire_to_structured_messages,
@@ -221,10 +225,13 @@ from qai.chat.application.use_cases._workspace_context import (
 from qai.chat.application.use_cases._long_term_memory import (
     MEMORY_BLOCK_EXTRA_KEY,
     PERSONA_IDENTITY_EXTRA_KEY,
+    USER_DISPLAY_NAME_EXTRA_KEY,
+    render_user_name_block as _render_user_name_block,
     resolve_persona_memory as _resolve_persona_memory_fn,
 )
 from qai.chat.application.use_cases.tool_advertise import (
     CONDITIONAL_TOOL_NAMES as _CONDITIONAL_TOOL_NAMES,
+    LOCAL_EXCLUDED_TOOLS as _LOCAL_EXCLUDED_TOOLS,
     SUB_AGENT_EXCLUDED_TOOLS as _SUB_AGENT_EXCLUDED_TOOLS,
     compose_advertised_tools as _compose_advertised_tools,
     schema_tool_name as _shared_schema_tool_name,
@@ -232,7 +239,7 @@ from qai.chat.application.use_cases.tool_advertise import (
 from qai.platform.events import EventBus
 from qai.platform.i18n import t as _t
 from qai.platform.ids import IdGenerator
-from qai.platform.logging import get_logger
+from qai.platform.logging import bind_log_fields, get_logger, reset_log_fields
 from qai.platform.scheduling.tool_concurrency import ToolConcurrencyManager
 from qai.platform.time import Clock
 
@@ -553,6 +560,12 @@ _LOCAL_MODEL_HINT_PREFIX = "local::"
 # optimisation path.
 _LOCAL_AGENT_MAIN_MARKER = "agent=main"
 
+#: Identity line of the on-device prompt. The cloud prompt opens with the
+#: builder's default identity ("You are QAI AppBuilder ..."); the minimal local
+#: prompt had none, so a local model introduced itself as its base model
+#: (e.g. "I am Qwen"). Kept to one short sentence for on-device context budgets.
+_LOCAL_IDENTITY = "You are QAI AppBuilder, an AI assistant running locally on this PC."
+
 #: Language-follow rule for the on-device (local model) system prompt. The
 #: local path assembles its prompt here and does NOT flow through
 #: ``RichSystemPromptBuilder``, so the cloud-side ``LANGUAGE_RULE_GUIDANCE``
@@ -657,6 +670,147 @@ def _build_local_workspace_directive(workspace_root: str) -> str:
         f"files under `{root}` — you may freely recurse inside it (e.g. "
         "`glob` with `**/*`). Only avoid recursive scans rooted at unbounded "
         "drive roots (e.g. `C:\\`) when looking for a place to work."
+    )
+
+
+#: Sub-directory of the workspace root that holds the per-session working
+#: directories derived by :meth:`StreamChatUseCase._derive_session_workspace`.
+#: A layout name only -- the root itself is always the runtime-resolved value.
+_SESSION_WORKSPACE_SUBDIR = "sessions"
+
+#: Repository root of the running application (``<root>/src/qai/chat/
+#: application/use_cases/streaming.py`` -> five parents up). Named in the
+#: on-device prompt so a local model stops looking for the app it is
+#: running inside -- the failure mode this fixes is a model that tries to
+#: ``git clone`` / ``pip install`` "QAIModelBuilder" to find a file that is
+#: already on this disk.
+_LOCAL_APP_ROOT: str = str(Path(__file__).resolve().parents[5])
+
+#: Tools whose presence means the turn can run commands on this host, so the
+#: host facts below are worth their prompt bytes. Any other tool set keeps
+#: the prompt as short as before.
+_LOCAL_EXECUTION_TOOL_NAMES: frozenset[str] = frozenset(
+    {"exec", "background_process"}
+)
+
+
+def _conversation_has_agent_history(conv: Any) -> bool:
+    """True when ``conv`` already holds a turn the agent itself produced.
+
+    Any message whose role is neither ``user`` nor ``system`` means a previous
+    turn already ran and may have written artefacts under the workspace root
+    this conversation was using. Such a conversation must keep that root.
+    """
+    for msg in getattr(conv, "messages", None) or ():
+        role = getattr(msg, "role", "")
+        role_text = str(getattr(role, "value", role)).strip().lower()
+        if role_text not in ("user", "system", ""):
+            return True
+    return False
+
+
+def _local_advertised_tool_names(extra: dict[str, Any]) -> frozenset[str]:
+    """Tool names actually advertised on THIS turn's wire.
+
+    Reads the list ``_collect_tool_schemas`` already composed (it runs before
+    the system prompt is built, see ``_build_llm_request``), so the prompt can
+    describe the tools the model really has instead of a static guess. Returns
+    an empty set when nothing was advertised or the value is malformed -- every
+    caller then renders its shorter, assumption-free variant.
+    """
+    schemas = extra.get("tools_schemas")
+    if not isinstance(schemas, (list, tuple)):
+        return frozenset()
+    names: set[str] = set()
+    for s in schemas:
+        if not isinstance(s, dict):
+            continue
+        fn = s.get("function")
+        if isinstance(fn, dict):
+            name = fn.get("name")
+            if isinstance(name, str):
+                names.add(name)
+    return frozenset(names)
+
+
+def _local_has_execution_tools(extra: dict[str, Any]) -> bool:
+    """True when this turn's tool schemas include an execution tool."""
+    return bool(_local_advertised_tool_names(extra) & _LOCAL_EXECUTION_TOOL_NAMES)
+
+
+def _local_has_skill_tool(extra: dict[str, Any]) -> bool:
+    """True when this turn advertises the ``skill`` tool.
+
+    On-device turns keep it at every window size, but it can still be absent
+    -- the per-session quick-toggle can disable the tool, and a sub-agent
+    without a skill whitelist is composed with ``enable_skill=False``. So the
+    skills section must ask THIS turn rather than assume: telling a model to
+    call a tool it was not given is the same class of failure as the
+    ``git clone`` hunt the warning in the skills section exists to stop.
+    """
+    return "skill" in _local_advertised_tool_names(extra)
+
+
+def _build_local_env_facts() -> str:
+    """Render the host facts an on-device model cannot infer by itself.
+
+    A cloud model routinely probes its environment with a throwaway command;
+    a small local model instead guesses -- searching the filesystem for an
+    interpreter, or mixing cmd and PowerShell syntax in one ``exec`` call
+    until it gives up. Stating the facts it actually needs (OS, the
+    interpreter path, the app root, which shell ``exec`` lands in) is far
+    cheaper than the retries. Only injected when the turn HAS an execution
+    tool (see :func:`_local_has_execution_tools`).
+
+    The shell sentence mirrors THIS tree's ``exec`` handler
+    (``_detect_shell_type``): POSIX markers -> sh, PowerShell markers -> PS,
+    everything else -> cmd.exe.
+    """
+    python_path = sys.executable or "<unknown>"
+    os_name = platform.system() or "Unknown"
+    return (
+        "## Host Environment\n"
+        f"- OS: {os_name}\n"
+        f"- Python interpreter for this process: `{python_path}`. Use this "
+        "exact path (or whatever interpreter path a tool/skill explicitly "
+        "hands you) when invoking `python`/`pip` via `exec`; do not search "
+        "PATH or the filesystem for another interpreter.\n"
+        f"- QAIModelBuilder application root: `{_LOCAL_APP_ROOT}` (distinct "
+        "from your working directory below \u2014 this is where the application "
+        "itself, not your task output, lives).\n"
+        "- `exec` picks its shell per command. It switches to PowerShell for "
+        "a leading `& `, a Verb-Noun cmdlet (e.g. `Get-ChildItem`), a "
+        "`$variable` or PowerShell operators/pipelines; to POSIX sh (when "
+        "PortableGit is installed) for heredocs, `&&`/`||` chains, `$(...)` "
+        "or `/c/...` paths; otherwise it runs cmd.exe. Never mix syntax from "
+        "different shells in one command."
+    )
+
+
+# User-facing notice shown by the main agent when a plain-text reply was cut off
+# by the output cap AND auto-continuation is not (or no longer) going to run.
+# Same wording as ``qai.chat.infrastructure.notice_text.make_truncation_notice``
+# (plain-text variant); duplicated as a literal because the application layer
+# must not import the infrastructure layer.
+_LENGTH_TRUNCATION_NOTICE_ZH: str = (
+    "\n\n⚠️ **生成被截断**（达到单次**输出**的 token 上限，并非历史上下文超限）。"
+    "本轮回复尚未完整结束。"
+    "\n\n可尝试：调高该模型的 `max_tokens`、让回复更简短，或把任务拆小后重试。"
+    "`/compact` 压缩的是输入历史，仅在历史确实过长时才有帮助。"
+)
+
+
+def _defers_length_notice(model_hint: str | None) -> bool:
+    """Whether the main agent takes over the plain-text truncation notice.
+
+    True for ordinary cloud turns (the only ones whose transport honours
+    ``__defer_length_notice__`` and whose truncation the main agent
+    auto-continues). False for local on-device models (never "exhaust"
+    continuation, adapter keeps its notice) and self-contained ``query::``
+    agents (own adapter, own notices).
+    """
+    return not _is_local_model_hint(model_hint) and not _is_self_contained_agent(
+        model_hint
     )
 
 
@@ -1576,6 +1730,82 @@ class _TurnBodyState:
     #: from ``meta`` entirely (no migration needed: ``meta_json`` is a TEXT
     #: JSON blob, and absent means "no chip").
     pending_integration_keys_this_turn: set[str] = field(default_factory=set)
+    #: Diagnostics only (``chat.turn.end`` log line): the ``code`` of the last
+    #: ERROR frame the LLM stream surfaced this turn (e.g. ``chat.llm.timeout``).
+    last_error_code: str | None = None
+    #: Diagnostics only: set once ``chat.turn.end`` was logged, so a later exit
+    #: path never logs the same turn twice.
+    turn_end_logged: bool = False
+
+
+#: Per-turn diagnostics record (set by ``_run_in_log_context``); the stall
+#: guard writes ``stalled_seconds`` into it. ``None`` outside a turn.
+_TURN_DIAG: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "qai_chat_turn_diag", default=None
+)
+
+
+def _mark_turn_stalled(seconds: float) -> None:
+    diag = _TURN_DIAG.get()
+    if diag is not None:
+        diag["stalled_seconds"] = seconds
+
+
+def _log_turn_end(
+    state: _TurnBodyState,
+    *,
+    outcome: str,
+    tab_id: str,
+    conversation_id: str,
+    model_hint: str,
+    started_ms: int,
+    now_ms: int,
+    level: str = "info",
+    **extra: Any,
+) -> None:
+    """Log one ``chat.turn.end`` line: how and why a chat turn ended.
+
+    Synchronous and never raises, so it is safe on every exit path of
+    :meth:`StreamChatUseCase._run` — including ``GeneratorExit`` /
+    ``CancelledError`` handlers, where awaiting is not allowed. Reads ``state``
+    only; never changes the turn.
+    """
+    if state.turn_end_logged:
+        return
+    state.turn_end_logged = True
+    try:
+        usage = state.turn_usage or {}
+        stalled_s = (_TURN_DIAG.get() or {}).get("stalled_seconds")
+        if stalled_s is not None:
+            # The stall guard cut the model stream off; the turn then wound up
+            # through the normal tail, which would otherwise read "completed".
+            extra["stall_seconds"] = round(float(stalled_s), 1)
+            if outcome in ("completed", "llm_error"):
+                outcome = "stalled"
+                level = "warning"
+        if (_TURN_DIAG.get() or {}).get("empty_reply") and outcome == "completed":
+            # Ended on "the model answered with nothing, even after a retry".
+            outcome = "empty_reply"
+            level = "warning"
+        getattr(_log, level)(
+            "chat.turn.end",
+            outcome=outcome,
+            tab_id=tab_id,
+            conversation_id=conversation_id,
+            model=model_hint,
+            duration_ms=max(0, now_ms - started_ms),
+            ttft_ms=state.ttft_ms,
+            frames=state.frame_count,
+            rounds=max(1, len(state.round_request_ids)),
+            tool_calls=len(state.tc_frames),
+            text_chars=sum(len(p) for p in state.assistant_text_parts),
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            llm_error=state.last_error_code,
+            **extra,
+        )
+    except Exception:  # noqa: BLE001 - diagnostics must never break a turn
+        pass
 
 
 class StreamChatUseCase:
@@ -1685,6 +1915,11 @@ class StreamChatUseCase:
         # the ``apps/api`` bridge so the chat context never imports
         # user_prefs.  ``None`` disables persona injection.
         code_persona_resolver: CodePersonaResolverPort | None = None,
+        # Returns the signed-in (SSO) user's display name, "" when nobody is
+        # signed in or SSO is off. Wired at the apps composition root (the chat
+        # context must not import the interfaces auth module). ``None`` = never
+        # address the user by name.
+        user_display_name_provider: Callable[[], str] | None = None,
         max_followup_rounds: int = DEFAULT_MAX_FOLLOWUP_ROUNDS,
         # ---- Per-turn max-rounds reader (user-configurable safety net) ----
         # When wired, called once per turn to read the user's optional round
@@ -1943,6 +2178,18 @@ class StreamChatUseCase:
         # provides it.  ``None`` (unit stubs) keeps the direct repository
         # call, byte-for-byte the pre-queue behaviour.
         conversation_write_queue: "Any | None" = None,
+        # ---- Per-family max_tokens override table (Q2, 2026-11) ----
+        # Same process-wide table ``ProviderRoutingLLMStream`` gets from the
+        # DI composition root (loaded once from
+        # ``config/model_family_overrides.json``). ``_apply_sampling_params``
+        # below duplicates ``provider_routing_stream._inject_family_sampling_
+        # defaults`` for the tool_params-carried-sampling-params path (sub-
+        # agent / discussion speaker/social/validator turns), so it needs the
+        # SAME override table or a sub-agent turn keeps getting the stale
+        # hardcoded family default while a main-agent turn gets the retuned
+        # one. ``None`` (legacy callers / unit stubs) keeps this a no-op —
+        # identical to the pre-override behaviour.
+        family_max_tokens_overrides: dict[str, Any] | None = None,
     ) -> None:
         self._conversations = conversations
         self._tabs = tabs
@@ -1972,6 +2219,7 @@ class StreamChatUseCase:
         # are constructed.
         self._chat_stream_broadcaster: Any = None
         self._conversation_write_queue = conversation_write_queue
+        self._family_max_tokens_overrides = family_max_tokens_overrides or {}
         # PR-401c
         self._retry_policy = retry_policy
         self._guardrail_factory = guardrail_factory
@@ -2018,6 +2266,7 @@ class StreamChatUseCase:
         # R12 dealign: optional cross-BC code-persona resolver (apps
         # bridge); ``None`` disables persona injection.
         self._code_persona_resolver = code_persona_resolver
+        self._user_display_name_provider = user_display_name_provider
         # Unified sub-agent spawn bridge: the ONLY way an ``agent`` tool_call
         # becomes a running sub-agent.  ``None`` ⇒ no spawn capability.
         self._sub_agent_bridge = sub_agent_bridge
@@ -2365,7 +2614,41 @@ class StreamChatUseCase:
         by the caller; each yielded frame has already been persisted as
         an event before reaching the caller.
         """
-        return self._run(request)
+        return self._run_in_log_context(request)
+
+    async def _run_in_log_context(
+        self,
+        request: StreamChatInput,
+    ) -> AsyncIterator[StreamFrame]:
+        """Run :meth:`_run` with the turn bound into the log context.
+
+        Every log line emitted while this turn runs (adapters, guards,
+        tools, tasks spawned from it) carries ``tab_id`` / ``conversation_id``
+        via structlog contextvars, and a per-turn diagnostics record lets the
+        stall guard mark the turn (``chat.turn.end outcome=stalled``).
+        Frames pass through unchanged. The inner generator is closed
+        explicitly so its interrupt handlers run exactly when they did before.
+        """
+        tokens: Any = None
+        try:
+            tokens = bind_log_fields(
+                tab_id=request.tab_id.value,
+                conversation_id=request.conversation_id.value,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must never block a turn
+            tokens = None
+        diag_token = _TURN_DIAG.set({})
+        inner = self._run(request)
+        try:
+            async for frame in inner:
+                yield frame
+        finally:
+            await inner.aclose()
+            try:
+                _TURN_DIAG.reset(diag_token)
+            except (ValueError, RuntimeError):  # closed from another context
+                pass
+            reset_log_fields(tokens)
 
     async def collect_completion_text(self, request: StreamChatInput) -> str:
         """Run a turn and return the concatenated assistant text.
@@ -2648,6 +2931,7 @@ class StreamChatUseCase:
             stream_frames,
             handle,
             frame_stall_budget_s=self._frame_stall_budget_s,
+            on_stall=_mark_turn_stalled,
         ):
             yield frame
 
@@ -3001,6 +3285,34 @@ class StreamChatUseCase:
                         text_len=len(_partial_text),
                     )
                     break
+                # Retry budget exhausted (or not applicable): the transport
+                # withheld its in-stream "generation truncated" notice because
+                # we asked it to defer (see ``_defers_length_notice``), so show
+                # it now, right before the final END, so the user still learns
+                # the reply was cut off.
+                if (
+                    bool(frame.payload.get("truncated"))
+                    and not state.tc_frames
+                    and _defers_length_notice(request.model_hint)
+                ):
+                    _notice_frame = StreamFrame.chunk(
+                        frame_id=f"r0-trunc-notice-{frame.sequence}",
+                        sequence=frame.sequence,
+                        text=_LENGTH_TRUNCATION_NOTICE_ZH,
+                    )
+                    state.frame_count += 1
+                    await self._publish(
+                        ChatStreamFrameEvent(
+                            tab_id=tab.id,
+                            conversation_id=conv.id,
+                            frame=_notice_frame,
+                        ),
+                    )
+                    yield _notice_frame
+                    state.assistant_text_parts.append(
+                        _LENGTH_TRUNCATION_NOTICE_ZH
+                    )
+                    frame = replace(frame, sequence=frame.sequence + 1)
                 _pub_u = frame.payload.get("usage")
                 if isinstance(_pub_u, dict):
                     _pub_end_usage = self._append_display_usage_fields(
@@ -3099,6 +3411,7 @@ class StreamChatUseCase:
                 # message on the frontend (the real frame was already
                 # published above via ``_publish``).
                 state.had_llm_error = True
+                state.last_error_code = str(frame.payload.get("code") or "unknown")
             elif frame.frame_type in _SUBAGENT_FRAME_TYPES:
                 # V1 parity (useChat.js:62 / 2404): fold the relayed
                 # sub-agent frame into a persistable block so a reload
@@ -3426,6 +3739,7 @@ class StreamChatUseCase:
                 # closes the turn). Parity with the round-0 ERROR branch in
                 # ``_drain_main_stream`` (streaming.py ~1763).
                 state.had_llm_error = True
+                state.last_error_code = str(fu_frame.payload.get("code") or "unknown")
             elif fu_frame.frame_type is StreamFrameType.END:
                 # Last END frame of the agentic turn carries the
                 # cumulative usage; keep the latest seen.
@@ -3859,6 +4173,13 @@ class StreamChatUseCase:
                         model_hint, provider,
                     )
                 except MissingModelContextLengthError as exc:
+                    _log.warning(
+                        "chat.turn.rejected",
+                        reason=exc.code,
+                        model=model_hint,
+                        provider=provider,
+                        error=str(exc),
+                    )
                     yield StreamFrame.error(
                         frame_id="context-window-error",
                         sequence=0,
@@ -4000,6 +4321,12 @@ class StreamChatUseCase:
         except Exception:
             # Pre-stream setup failed — release the STREAMING tab so it does
             # not stay permanently dead. Best-effort (shield + swallow).
+            _log.exception(
+                "chat.turn.setup_failed",
+                tab_id=tab.id.value,
+                conversation_id=conv.id.value,
+                model=model_hint,
+            )
             try:
                 await asyncio.shield(
                     self._release_streaming_tab(tab=tab, now=self._clock.now())
@@ -4048,6 +4375,32 @@ class StreamChatUseCase:
         # leaves every completed tool round on disk (V1 frontend-save parity,
         # done server-side).
         state.turn_persist_baseline = len(conv.messages)
+        # Diagnostics: one ``chat.turn.start`` here and exactly one
+        # ``chat.turn.end`` on whichever exit path the turn takes (see
+        # ``_log_turn_end``). A ``start`` with no ``end`` in the log means the
+        # backend process itself died mid-turn.
+        _turn_log = {
+            "tab_id": tab.id.value,
+            "conversation_id": conv.id.value,
+            "model_hint": model_hint,
+            "started_ms": _turn_started_ms,
+        }
+        _tool_params = (request.extra or {}).get("tool_params") if request.extra else None
+        _log.info(
+            "chat.turn.start",
+            tab_id=tab.id.value,
+            conversation_id=conv.id.value,
+            model=model_hint,
+            provider=(
+                _tool_params.get("selected_model_provider")
+                if isinstance(_tool_params, dict)
+                else None
+            ),
+            context_limit=(request.extra or {}).get("_context_limit") if request.extra else None,
+            history_messages=len(conv.messages),
+            user_chars=len(getattr(request.user_message, "text", "") or ""),
+            subagent_takeover=state.is_subagent_takeover,
+        )
 
         # ── tool_mode_changed detection ──────────────────────────────
         # Discover the effective tool mode (which may differ from the
@@ -4161,8 +4514,13 @@ class StreamChatUseCase:
                 # (and final) pass.
                 _round0_retry_count = 0
                 while True:
+                    # On-device models skip the exhaustion cap: a local
+                    # model's per-response ceiling is routinely hit, and the
+                    # cloud-oriented "give up after N retries" notice would
+                    # only strand the user mid-answer.
                     _allow_round0_retry = (
                         _round0_retry_count < _MAX_CONSECUTIVE_TRUNCATION_RETRIES
+                        or _is_local_model_hint(request.model_hint)
                     )
                     stream_frames = self._open_initial_stream(
                         conv=conv, tab=tab, request=request,
@@ -4254,6 +4612,12 @@ class StreamChatUseCase:
             # cancellation still propagates (asyncio contract). ``shield``
             # protects the flush from the in-flight cancellation.
             _cancel_now = self._clock.now()
+            _log_turn_end(
+                state, outcome="cancelled", level="warning",
+                now_ms=_now_ms(self._clock),
+                detail="task cancelled (page refresh / client disconnect / server shutdown)",
+                **_turn_log,
+            )
 
             async def _flush_and_mark_interrupted() -> None:
                 _last = await self._flush_tool_calls_on_interrupt(
@@ -4320,6 +4684,8 @@ class StreamChatUseCase:
             raise
         except ChatStreamAbortedError:
             state.aborted = True
+            # ``chat.turn.end`` for this path is logged in the ``if state.aborted``
+            # block below (with the abort reason).
             await self._fire_hook(
                 HookEvent.ON_ERROR, payload={"category": "aborted"}
             )
@@ -4341,6 +4707,12 @@ class StreamChatUseCase:
             # ``yield`` when the consumer calls ``aclose()``. Awaiting here is
             # legal as long as we do NOT ``yield`` again; we release the tab
             # then re-raise so the generator closes cleanly (asyncio contract).
+            _log_turn_end(
+                state, outcome="consumer_closed", level="warning",
+                now_ms=_now_ms(self._clock),
+                detail="stream closed by its consumer before the turn finished",
+                **_turn_log,
+            )
             try:
                 _gx_now = self._clock.now()
                 # Flush parity with the CancelledError / Exception paths: a
@@ -4416,6 +4788,14 @@ class StreamChatUseCase:
             # server-side, so we replicate that durability guarantee here
             # by persisting the accumulated tool frames before re-raising.
             state.run_error = exc
+            _log_turn_end(
+                state, outcome="exception", level="error",
+                now_ms=_now_ms(self._clock),
+                error_type=type(exc).__name__,
+                error=str(exc)[:500],
+                exc_info=exc,
+                **_turn_log,
+            )
             try:
                 await self._flush_tool_calls_on_interrupt(
                     conv=conv, user_msg=user_msg, now=self._clock.now(),
@@ -4619,6 +4999,12 @@ class StreamChatUseCase:
             await self._persist_subagent_takeover(
                 takeover_session, request=request, state=state,
             )
+            _log_turn_end(
+                state, outcome="aborted", level="warning",
+                now_ms=_now_ms(self._clock),
+                abort_reason=state.abort_reason,
+                **_turn_log,
+            )
             # Operator hooks: session end on the abort exit.
             await self._fire_hook(HookEvent.ON_SESSION_END)
             await self._handle_abort(
@@ -4644,6 +5030,13 @@ class StreamChatUseCase:
             state=state,
         ):
             yield fr
+        _log_turn_end(
+            state,
+            outcome="llm_error" if state.had_llm_error else "completed",
+            level="warning" if state.had_llm_error else "info",
+            now_ms=_now_ms(self._clock),
+            **_turn_log,
+        )
 
         # Operator hook: post message (the assistant's reply for this turn is
         # fully finalized + persisted). Fires BEFORE on_complete / on_session_end
@@ -6448,9 +6841,17 @@ class StreamChatUseCase:
             fallback_parent_id=final_parent_id,
             stable_ids_by_round=stable_subagent_summary_ids,
         )
+        # A turn that produced no text at all still gets a persisted
+        # assistant row (the rounds / tool cards hang off it), but an EMPTY
+        # body is indistinguishable from "nothing happened" on reload and
+        # leaves the next turn's wire with a contentless assistant slot that
+        # some providers reject. A visible marker keeps the turn auditable.
+        _output_text = joined
+        if not _output_text.strip():
+            _output_text = "[empty]"
         assistant_msg = self._build_message(
             role=MessageRole.ASSISTANT,
-            content=MessageContent(text=joined),
+            content=MessageContent(text=_output_text),
             now=now,
             parent_id=final_parent_id,
             usage=turn_usage,
@@ -8249,6 +8650,7 @@ class StreamChatUseCase:
         self,
         wire_messages: list[dict[str, Any]],
         round_results: list[dict[str, Any]],
+        model_hint: str | None = None,
     ) -> None:
         """Inject a follow-up multimodal ``role:user`` message for question
         images (V2 enhancement).
@@ -8302,6 +8704,7 @@ class StreamChatUseCase:
                 source_text=result_text,
                 cloud_format=_img_fmt,
                 cloud_quality=_img_q,
+                is_local_model=_is_local_model_hint(model_hint),
             )
             if blocks:
                 wire_messages.append(
@@ -8382,6 +8785,9 @@ class StreamChatUseCase:
         # <long_term_memory> block and applies the IDENTITY.md override. Same
         # scope/gate as the workspace-context block above.
         self._resolve_persona_memory(extra=extra, request=request)
+        # Cloud AND local: the signed-in user's name, so both prompt paths can
+        # address the user by it.
+        self._resolve_user_display_name(extra=extra)
         self._apply_system_prompt(extra=extra, request=request)
 
         # Surface the FULLY-built system prompt back onto ``request.extra``
@@ -8603,6 +9009,16 @@ class StreamChatUseCase:
                 messages=dump_messages,
             )
 
+        # The main agent auto-continues a plain-text ``finish_reason=length``
+        # reply (round 0: ``_drain_main_stream``; later rounds:
+        # ``_on_round_end``), so ask the transport NOT to inject the
+        # "generation truncated" notice into the answer; it is shown here only
+        # when the continuation budget is exhausted. Local on-device models and
+        # self-contained agents never exhaust / use this path, so they keep the
+        # adapter-emitted notice. Other ``llm.stream`` callers do not set it.
+        if _defers_length_notice(request.model_hint):
+            extra["__defer_length_notice__"] = True
+
         return LLMStreamRequest(
             conversation_id=conv.id,
             tab_id=tab.id,
@@ -8711,7 +9127,16 @@ class StreamChatUseCase:
         #    cloud payload matches V1.  Best-effort: a profile lookup never
         #    breaks a turn.
         try:
-            profile = get_model_profile(model_hint or "")
+            # 2026-11 (external-skill max_tokens bug, Q2): thread the same
+            # per-family override table the main-agent path gets from the DI
+            # root (``ProviderRoutingLLMStream``), so a sub-agent / discussion
+            # turn whose sampling params arrive via ``tool_params`` gets the
+            # identical, retuned family default instead of the stale
+            # hardcoded one.
+            profile = get_model_profile(
+                model_hint or "",
+                family_overrides=self._family_max_tokens_overrides,
+            )
         except Exception as exc:  # noqa: BLE001 — never crash a turn
             _log.warning("chat.sampling_profile_failed", error=str(exc))
             return
@@ -8831,8 +9256,11 @@ class StreamChatUseCase:
         # the SAME helper, so the two loops can never drift).
         #
         # Main agent (not a take-over): nothing excluded, ``agent`` injected on
-        # every depth-0 turn (V1 chat_handler.py:392-395; the live on-device
-        # payload audit confirmed the 9th tool is ``agent``).
+        # every CLOUD depth-0 turn (V1 chat_handler.py:392-395). LOCAL turns no
+        # longer get it: ``inject_agent`` stays ``True`` here, and the shared
+        # helper's own ``not is_local`` drops it -- see the ``agent`` entry in
+        # ``tool_advertise.LOCAL_EXCLUDED_TOOLS`` for why an on-device window
+        # cannot carry a spawn's result.
         #
         # Take-over of a sub-agent (``extra["_subagent_takeover"]``): the user
         # is conversing AS/WITH that sub-agent, so the set matches the
@@ -8989,6 +9417,57 @@ class StreamChatUseCase:
         ws = meta.get("workspace")
         if isinstance(ws, str) and ws.strip():
             extra["_session_workspace_root"] = ws.strip()
+            return
+        if not _is_local_model_hint(getattr(request, "model_hint", None)):
+            return
+        derived = self._derive_session_workspace(conv)
+        if derived is None:
+            return
+        try:
+            conv.set_workspace(derived, now=self._clock.now())
+            await self._conversations.save(conv)
+        except Exception:  # noqa: BLE001 -- never break prompt assembly
+            return
+        _log.info(
+            "chat.session_workspace_derived",
+            conversation_id=conv_id.value,
+            workspace=derived,
+        )
+        extra["_session_workspace_root"] = derived
+
+    def _derive_session_workspace(self, conv: Any) -> str | None:
+        """Derive a per-conversation working directory, or ``None`` to skip.
+
+        Returns ``None`` -- leaving the conversation on the global workspace --
+        when the conversation already ran a turn (its artefacts live under the
+        root it used), when its id yields no usable directory name, or when the
+        directory cannot be created. Otherwise the directory is created and its
+        absolute path returned, so the first turn of a NEW conversation starts
+        in a directory no other conversation has written to.
+
+        Only called for local (``local::``) turns: the isolation stops a small
+        on-device model from adopting another session's leftovers, while cloud
+        turns keep the global root so its ``AGENTS.md`` / ``CLAUDE.md`` stay
+        readable.
+        """
+        if _conversation_has_agent_history(conv):
+            return None
+        conv_id = getattr(getattr(conv, "id", None), "value", None)
+        if not isinstance(conv_id, str):
+            return None
+        slug = re.sub(r"[^A-Za-z0-9_-]", "", conv_id)[:64]
+        if not slug:
+            return None
+        try:
+            target = (
+                Path(self._effective_workspace_root_str(None))
+                / _SESSION_WORKSPACE_SUBDIR
+                / slug
+            )
+            target.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError):
+            return None
+        return str(target)
 
     async def _resolve_workspace_context_files(
         self,
@@ -9087,6 +9566,26 @@ class StreamChatUseCase:
             identity_override=bool(identity),
             identity_chars=len(identity) if identity else 0,
         )
+
+    def _resolve_user_display_name(self, *, extra: dict[str, Any]) -> None:
+        """Publish the signed-in user's name on ``extra`` (cloud and local).
+
+        Skipped for channel turns (WeChat / Feishu): the person writing there is
+        a remote channel user, not whoever is signed in to this app. A value a
+        caller already put on ``extra`` is kept. Best-effort: a failing provider
+        only means the user is not addressed by name.
+        """
+        if self._user_display_name_provider is None:
+            return
+        if USER_DISPLAY_NAME_EXTRA_KEY in extra or "channel_kind" in extra:
+            return
+        try:
+            name = str(self._user_display_name_provider() or "").strip()
+        except Exception:  # noqa: BLE001 — never break prompt assembly
+            _log.warning("chat.user_display_name.provider_failed", exc_info=True)
+            return
+        if name:
+            extra[USER_DISPLAY_NAME_EXTRA_KEY] = name
 
     def _effective_workspace_root_str(self, session_root: str | None) -> str:
         """Resolve the effective workspace root string (V1-parity fallback).
@@ -9229,12 +9728,55 @@ class StreamChatUseCase:
             workspace_root = _builder_ws if isinstance(_builder_ws, str) else ""
         workspace_directive = _build_local_workspace_directive(workspace_root)
 
-        parts: list[str] = [_LOCAL_AGENT_MAIN_MARKER, workspace_directive]
+        parts: list[str] = [_LOCAL_AGENT_MAIN_MARKER, _LOCAL_IDENTITY, workspace_directive]
+        if _local_has_execution_tools(extra):
+            parts.append(_build_local_env_facts())
         if skills_xml:
-            parts.append(skills_xml)
+            # Heading + anti-fetch preamble (on-device only): the cloud path's
+            # richer prompt already frames the catalog, but a small local
+            # model reads a bare ``<location>`` path as "a project I must
+            # obtain" and spends whole turns on `git clone` / `pip install`
+            # for a SKILL.md that is already on this disk. State the facts
+            # that stop it: local file, never fetch, and how to actually open
+            # one.
+            #
+            # How to OPEN a skill depends on this turn's tool set: ``skill``
+            # is advertised on-device at every window size, but a session
+            # toggle (or a sub-agent composed with ``enable_skill=False``) can
+            # still remove it, so name it only when it is really there and
+            # fall back to ``read`` otherwise.
+            if _local_has_skill_tool(extra):
+                open_instruction = (
+                    "To use one, call the `skill` tool with its <name> \u2014 it "
+                    "loads that SKILL.md for you. Calling `read` on the "
+                    "<location> path works too.\n"
+                )
+            else:
+                open_instruction = (
+                    "The ONLY correct action is to call `read` directly on "
+                    "the given <location> path.\n"
+                )
+            parts.append(
+                "## Available Skills\n"
+                "\u26a0\ufe0f CRITICAL: Every <location> path below is an "
+                "EXISTING LOCAL FILE on this machine's disk \u2014 NOT a "
+                "remote repository.\n"
+                "NEVER run `git clone`, `pip install`, `pip download`, or "
+                "any package-manager/network command to fetch "
+                "\"model-hub\", \"model-builder\", \"QAI-Model-Builder\", "
+                "or any similarly-named project.\n"
+                "Any such attempt WILL FAIL and waste significant time. "
+                f"{open_instruction}"
+                f"{skills_xml}"
+            )
         # Language-follow rule (on-device counterpart of the cloud
-        # LANGUAGE_RULE_GUIDANCE; see _LOCAL_LANGUAGE_RULE).
-        parts.append(_LOCAL_LANGUAGE_RULE)
+        # LANGUAGE_RULE_GUIDANCE; see _LOCAL_LANGUAGE_RULE). Headed like the
+        # sections above so the sections stay separable to a small model.
+        user_name = extra.get(USER_DISPLAY_NAME_EXTRA_KEY)
+        user_block = _render_user_name_block(user_name) if isinstance(user_name, str) else ""
+        if user_block:
+            parts.append(user_block)
+        parts.append(f"## Language\n{_LOCAL_LANGUAGE_RULE}")
         injection = "\n\n".join(parts)
 
         if base_text:
@@ -10418,6 +10960,15 @@ class StreamChatUseCase:
         from ``request``.
         """
         outcome["recovered"] = False
+        # Client-side compaction is OFF for on-device models (see
+        # ``CompactionCheckpointEngine.maybe_compress``), so there is nothing
+        # this pass could reclaim: it would show a compression-progress
+        # banner, compress nothing, and close with a ``failed_no_room``
+        # notice that blames the user for a limit they cannot act on. Leave
+        # with ``recovered`` False and no frames at all -- the caller then
+        # forwards the provider's original error untouched.
+        if _is_local_model_hint(request.model_hint):
+            return
         conversation_id = getattr(getattr(conv, "id", None), "value", None)
         model_id = request.model_hint or ""
         context_limit = int(
@@ -10841,6 +11392,19 @@ class StreamChatUseCase:
                 f"conversation (per-session setting or persona restriction)"
             )
             success = False
+        elif (
+            tool_name in _LOCAL_EXCLUDED_TOOLS
+            and _is_local_model_hint(request.model_hint)
+        ):
+            # LOCAL turns never run a ``LOCAL_EXCLUDED_TOOLS`` tool (today:
+            # ``agent``). The advertise filter already hides it; this is the
+            # execution-side backstop for a call recalled from history / habit
+            # that would otherwise reach the registered handler and spawn.
+            raw_result = (
+                f"[tool_disabled] tool {tool_name!r} is not available on "
+                f"local (on-device) models"
+            )
+            success = False
         elif verdict.decision is GuardrailDecision.BLOCK:
             raw_result = f"[guardrail_blocked] {verdict.reason}"
             success = False
@@ -10925,6 +11489,14 @@ class StreamChatUseCase:
                     raw_result = invocation.result
                     success = invocation.ok
                     tool_error_code = invocation.error_code
+                    # A handler that RAISED comes back as ok=False with no result
+                    # text; reading only ``.result`` would show the model (and the
+                    # UI card) a bare "None" and hide the real error. Use the
+                    # error message, in the ``[tool_error]`` form the card
+                    # persistence recognises as a failure.
+                    _failed_text = _failed_invocation_text(invocation)
+                    if _failed_text is not None:
+                        raw_result = _failed_text
                     # ``terminal_kind`` (§3.1 tail): the adapter can flag a
                     # semantically distinct successful outcome (today: the
                     # background_process bridge marks ``stop``/``restart`` so
@@ -11449,19 +12021,15 @@ class StreamChatUseCase:
         # starting another round (DECISION: allow the round that would overshoot
         # to FINISH — we can't un-send it — but do NOT open the next; honest,
         # predictable UX). ``_budget_local_hinted`` throttles the "budget not
-        # enforceable on local turns" advisory to once per turn;
-        # ``_budget_local_hint_pending`` is set by ``_on_round_end`` and drained
-        # (emitted as a marked chunk) by the emitter — kept OUT of
-        # ``_on_round_end`` because that hook returns a value (not an async
-        # generator; it must not ``yield``). Declared HERE (before the round-0
-        # fold below) so the round-0 short-circuit can set ``_budget_exceeded``.
+        # enforceable on local turns" log to once per turn. Declared HERE
+        # (before the round-0 fold below) so the round-0 short-circuit can set
+        # ``_budget_exceeded``.
         _budget_exceeded: bool = False
         # Captured when the cap is hit so the terminal END can carry the
         # decision metadata (used / cap / next-cap) for the frontend dialog.
         _budget_used_at_stop: int = 0
         _budget_max_at_stop: int = 0
         _budget_local_hinted: bool = False
-        _budget_local_hint_pending: bool = False
 
         # ── Per-conversation budget: fold ROUND 0's usage once (max_budget) ──
         # Round 0's LLM stream is drained in the outer ``_run`` (before this
@@ -11663,7 +12231,9 @@ class StreamChatUseCase:
                 round_tool_calls=current_round_calls,
                 round_results=round0_results,
             )
-            self._maybe_inject_question_images(wire_messages, round0_results)
+            self._maybe_inject_question_images(
+                wire_messages, round0_results, model_hint=request.model_hint,
+            )
             # Turn-internal live ctx refresh: round 0 just completed with a
             # provider-measured wire size — push it so the main badge updates
             # immediately (before the first follow-up round streams). Skipped
@@ -11680,6 +12250,10 @@ class StreamChatUseCase:
         # stamps the round's frames with it.
         _round_rid: str | None = None
         _no_progress_text: str | None = None
+        # Set when the model still answered with nothing after the one-shot
+        # empty-completion retry: the turn ends with a visible notice instead
+        # of silently (the reported "会话收到空回复后就停止了").
+        _empty_reply_text: str | None = None
         # ── Turn-internal SYSTEM_NOTICE integration state (§A3) ───────────
         # ``_pending_integration_count`` counts CONSECUTIVE re-opens caused
         # by newly-landed pending notices; reset to 0 at the start of every
@@ -11986,6 +12560,7 @@ class StreamChatUseCase:
                         source_text=text,
                         cloud_format=_inj_fmt,
                         cloud_quality=_inj_q,
+                        is_local_model=_is_local_model_hint(request.model_hint),
                     )
                 contents.append(vision_blocks if vision_blocks else text)
             return contents
@@ -12407,7 +12982,9 @@ class StreamChatUseCase:
                 round_tool_calls=list(_round_pending["frames"]),
                 round_results=round_results,
             )
-            self._maybe_inject_question_images(wire_messages, round_results)
+            self._maybe_inject_question_images(
+                wire_messages, round_results, model_hint=request.model_hint,
+            )
 
         async def _on_round_end(
             round_no: int,
@@ -12418,11 +12995,11 @@ class StreamChatUseCase:
             nonlocal empty_completion_retry_used, compressed_history_override
             nonlocal last_tool_round, _last_call_sig, _repeat_count
             nonlocal _consecutive_length_retries
-            nonlocal _no_progress_text
+            nonlocal _no_progress_text, _empty_reply_text
             nonlocal last_round_usage
             nonlocal _budget_exceeded
             nonlocal _budget_used_at_stop, _budget_max_at_stop
-            nonlocal _budget_local_hinted, _budget_local_hint_pending
+            nonlocal _budget_local_hinted
             nonlocal _pending_integration_count
             # DIAG (Problem B — turn_usage prompt_tokens explodes to ~10M):
             # ``_accumulate_usage`` SUMs every integer usage key — including
@@ -12519,14 +13096,13 @@ class StreamChatUseCase:
             # per-round measurement (``last_round_*`` — single round, NEVER the
             # cumulative ``turn_usage`` SUM which is Anthropic-corrupt), never an
             # estimate. Local (on-device) turns emit no usage → skip enforcement
-            # entirely (NPU produces no authoritative count; emit a one-per-turn
-            # advisory hint instead). Gemini partial-reliability: a round whose
+            # entirely (NPU produces no authoritative count; log once per turn).
+            # Gemini partial-reliability: a round whose
             # usage reports prompt_tokens=0 AND completion_tokens=0 is not
             # enforced (log a warning) — no truth to enforce against.
             if _is_local_model_hint(request.model_hint):
                 if not _budget_local_hinted:
                     _budget_local_hinted = True
-                    _budget_local_hint_pending = True
                     _log.debug(
                         "chat.budget_local_skip",
                         conversation_id=getattr(
@@ -12603,7 +13179,10 @@ class StreamChatUseCase:
             # re-hitting the ceiling cannot loop forever.
             if end_payload.get("truncated") and not has_pending:
                 _consecutive_length_retries += 1
-                if _consecutive_length_retries > _MAX_CONSECUTIVE_TRUNCATION_RETRIES:
+                if (
+                    _consecutive_length_retries > _MAX_CONSECUTIVE_TRUNCATION_RETRIES
+                    and not _is_local_model_hint(request.model_hint)
+                ):
                     _log.warning(
                         "chat.length_truncation_retry_budget_exhausted",
                         round_no=round_no,
@@ -12668,6 +13247,24 @@ class StreamChatUseCase:
                 return RoundEndDecision(
                     retry=True, retry_wire=list(wire_messages)
                 )
+            # The retry above came back empty as well: stop and tell the user
+            # why, with the size of the request that got the empty reply.
+            if (
+                is_stop
+                and not text_clean
+                and not has_pending
+                and last_tool_round > 0
+                and empty_completion_retry_used
+                and round_no > 1
+            ):
+                _empty_reply_text = self._empty_reply_notice(
+                    request=request,
+                    end_payload=end_payload,
+                    wire_messages=wire_messages,
+                    last_round_usage=last_round_usage,
+                    round_no=round_no,
+                )
+                return RoundEndDecision(stop=True, final_text="")
             if has_pending:
                 # This round issued tool calls → it ran a tool; run the
                 # no-progress detection on this batch's signature.
@@ -12896,24 +13493,6 @@ class StreamChatUseCase:
                 # re-emits its lead-in every round does not concatenate
                 # "<lead-in><lead-in>" into the final persisted message.
                 assistant_text_parts.clear()
-                # Per-conversation budget (max_budget_tokens): if the PREVIOUS
-                # round was a local (NPU) turn, the budget is not enforceable
-                # there (no authoritative usage) — surface a once-per-turn
-                # advisory as a marked chunk so the user knows local turns are
-                # neither counted nor capped. Drained here (not inside
-                # ``_on_round_end``, which returns a value and cannot yield).
-                if _budget_local_hint_pending:
-                    _budget_local_hint_pending = False
-                    seq += 1
-                    yield StreamFrame.chunk(
-                        frame_id=f"fu-budget-local-{seq}",
-                        sequence=seq,
-                        text=(
-                            "\n\n_(本地模型无法统计 token 用量，"
-                            "本轮不计入也不受 token 预算限制。)_"
-                        ),
-                        round_index=kev.round_no,
-                    )
                 # ran just before this ``KernelRoundStarted`` (the inter-round
                 # seam), draining + persisting any pending injection(s) and
                 # stashing them in ``_injected_pending``. Forward one
@@ -13025,6 +13604,7 @@ class StreamChatUseCase:
                 if (
                     kev.frame is not None
                     and kev.frame.payload.get("code") == "prompt_too_long"
+                    and not _is_local_model_hint(request.model_hint)
                 ):
                     _log.info(
                         "chat.overflow_recovery.skipped",
@@ -13061,20 +13641,6 @@ class StreamChatUseCase:
                 if last_round_usage_out is not None and last_round_usage:
                     last_round_usage_out.clear()
                     last_round_usage_out.update(last_round_usage)
-                # Drain a pending local-turn budget advisory (a local FINAL round
-                # ends the turn here without a following KernelRoundStarted).
-                if _budget_local_hint_pending:
-                    _budget_local_hint_pending = False
-                    seq += 1
-                    yield StreamFrame.chunk(
-                        frame_id=f"fu-budget-local-{seq}",
-                        sequence=seq,
-                        text=(
-                            "\n\n_(本地模型无法统计 token 用量，"
-                            "本轮不计入也不受 token 预算限制。)_"
-                        ),
-                        round_index=kev.round_no,
-                    )
                 # Turn-internal notice-integration budget exhausted (§A3):
                 # more SYSTEM_NOTICE rows are still pending than this turn is
                 # willing to fold in. Tell the user why the turn closes with
@@ -13138,6 +13704,22 @@ class StreamChatUseCase:
                             used_tokens=_budget_used_at_stop,
                             max_tokens=_budget_max_at_stop,
                         ),
+                    )
+                    return
+                if _empty_reply_text is not None:
+                    # Empty reply even after the retry: visible notice + END.
+                    seq += 1
+                    yield StreamFrame.chunk(
+                        frame_id=f"fu-empty-{seq}",
+                        sequence=seq,
+                        text=_empty_reply_text,
+                        round_index=kev.round_no,
+                    )
+                    seq += 1
+                    yield StreamFrame.end(
+                        frame_id=f"fu-empty-end-{seq}",
+                        sequence=seq,
+                        reason="empty_reply",
                     )
                     return
                 if _no_progress_text is not None:
@@ -13378,6 +13960,71 @@ class StreamChatUseCase:
 
         return _gen()
 
+    def _empty_reply_notice(
+        self,
+        *,
+        request: "StreamChatInput",
+        end_payload: dict[str, Any],
+        wire_messages: list[dict[str, Any]],
+        last_round_usage: dict[str, Any] | None,
+        round_no: int,
+    ) -> str:
+        """User-facing text (and a WARNING log) for an empty reply after the retry.
+
+        Sizes, best source first: the request size the local adapter measured
+        on the body it sent (``request_est_tokens`` on END, includes system
+        prompt + tools), else an estimate of the wire; plus the last round's
+        provider-measured prompt and the context limit the turn ran with.
+        """
+        est: int | None = None
+        source = "none"
+        _req_est = end_payload.get("request_est_tokens")
+        if isinstance(_req_est, int) and _req_est > 0:
+            est, source = _req_est, "request_body"
+        else:
+            try:
+                est = _estimate_wire_tokens(
+                    wire_messages, model_hint=request.model_hint,
+                )
+                source = "wire_estimate"
+            except Exception:  # noqa: BLE001 - diagnostics only
+                est = None
+        last_prompt: int | None = None
+        if isinstance(last_round_usage, dict):
+            _lp = last_round_usage.get("prompt_tokens")
+            if isinstance(_lp, int) and _lp > 0:
+                last_prompt = _lp
+        try:
+            limit: int | None = int(
+                (request.extra or {}).get("_context_limit")
+                or get_context_limit(
+                    (request.model_hint or "").removeprefix("local::")
+                    or "__unknown__"
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            limit = None
+        _log.warning(
+            "chat.empty_reply_after_retry",
+            round_no=round_no,
+            model_hint=request.model_hint,
+            request_est_tokens=est,
+            request_size_source=source,
+            request_messages=end_payload.get("request_messages")
+            or len(wire_messages),
+            last_prompt_tokens=last_prompt,
+            context_limit=limit,
+        )
+        _diag = _TURN_DIAG.get()
+        if _diag is not None:
+            _diag["empty_reply"] = True
+        return _t(
+            "chat.empty_reply.after_retry",
+            est_tokens=est if est is not None else "?",
+            last_prompt_tokens=last_prompt if last_prompt is not None else "?",
+            context_limit=limit if limit is not None else "?",
+        )
+
     async def _maybe_compress_round(
         self,
         *,
@@ -13497,9 +14144,19 @@ class StreamChatUseCase:
         # an ordinary tool and goes through ``ToolInvocationPort`` like any
         # other (unchanged legacy behaviour for deployments that never wired
         # the sub-agent stack).
+        # LOCAL turns never spawn. This gate is the authoritative half: the
+        # schema-layer drop (``tool_advertise.LOCAL_EXCLUDED_TOOLS``) only stops
+        # the tool being ADVERTISED, while the split below keys off the call's
+        # NAME alone -- so a small on-device model recalling ``agent`` from its
+        # own transcript (or from a cloud turn earlier in the same
+        # conversation) would still spawn for real. Falling through to
+        # ``other_tc_frames`` hands the call to the ordinary tool path, whose
+        # unknown-tool error is the signal the model needs to correct itself.
         agent_tc_frames: list[StreamFrame] = []
         other_tc_frames: list[StreamFrame] = []
-        if self._sub_agent_bridge is not None:
+        if self._sub_agent_bridge is not None and not _is_local_model_hint(
+            getattr(request, "model_hint", None)
+        ):
             for tc_frame in pending_tool_calls:
                 name = tc_frame.payload.get("tool_name")
                 if isinstance(name, str) and name == "agent":

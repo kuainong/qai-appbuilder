@@ -41,7 +41,6 @@ import { useUiStore, type ToolMode } from "@/stores/ui";
 import { useVoiceInput, VOICE_ENGINES } from "@/composables/useVoiceInput";
 import { useContextUsage } from "@/composables/chat/useContextUsage";
 import { useForgeConfig } from "@/composables/useForgeConfig";
-import { useSkillsStore } from "@/stores/skills";
 import { useConversationsStore } from "@/stores/conversations";
 import { useClaudeCode } from "@/composables/useClaudeCode";
 import { useOpenCode } from "@/composables/useOpenCode";
@@ -90,6 +89,7 @@ import ModeFrameCoding from "./toolbar-modes/ModeFrameCoding.vue";
 import ModeFrameTranslate from "./toolbar-modes/ModeFrameTranslate.vue";
 import ModeFramePpt from "./toolbar-modes/ModeFramePpt.vue";
 import ModeFrameSsh from "./toolbar-modes/ModeFrameSsh.vue";
+import ModeFrameAiHubDevice from "./toolbar-modes/ModeFrameAiHubDevice.vue";
 // Internal-only sub-toolbars (MB Pro / GoMaster). Referenced lazily and ONLY
 // on the internal edition so the external open-source build tree-shakes the
 // dynamic import() away — the modules are physically absent from that bundle
@@ -142,7 +142,6 @@ const emit = defineEmits<{
 const {
   visibleToolbarModules,
   load: loadForgeConfig,
-  config: forgeConfig,
   ccEnabled,
   ocEnabled,
   workspaceModelRoot,
@@ -571,7 +570,7 @@ function fmtTokens(n: number): string {
 // ─── Model selection — useComposerModelSelection (ARCH-1 split) ──────────────
 // Owns the status-dot colour, selected-model label, cloud auto-select,
 // persisted-preference restore, local-model auto-load, and the
-// streaming→idle `noteInferred` + ctx refresh. See the composable for the
+// streaming→idle ctx refresh. See the composable for the
 // V1 parity notes (useModels.js).
 const {
   hasModels,
@@ -585,7 +584,6 @@ const {
   modelDropdownOpen,
   claudeCode,
   openCode,
-  forgeConfig,
   refreshCtx,
 });
 
@@ -700,6 +698,13 @@ function onJumpToMessage(messageId: string): void {
   emit("jump-to-message", messageId);
 }
 
+// ─── Local-model detection (gates unsupported image formats) ────────────────
+// Reuses `useComposerModelSelection`'s `currentModelIsCloud` (V1 parity
+// `app.js:531-538`), which already resolves the active tab's `modelId`
+// against the fetched local-model catalogue — no need for a separate
+// `local::`-prefix check.
+const isLocalModelActive = computed<boolean>(() => !currentModelIsCloud.value);
+
 // ─── Image attachments (H3) — usePendingImages (F1① cohesion split) ──────────
 // The pending-image queue + its file-picker / paste / external-intake /
 // upload lifecycle live in `composables/chat/usePendingImages.ts`. The
@@ -713,7 +718,7 @@ const {
   removePendingImage,
   handlePaste,
   uploadPendingImages,
-} = usePendingImages(text, fileInputRef);
+} = usePendingImages(text, fileInputRef, isLocalModelActive);
 
 // Image lightbox for the pending-image thumbnails (V1 index.html:1446
 // `@click="lightboxSrc = img.dataUrl"`). Shared logic with `ChatMessageList`
@@ -1118,10 +1123,6 @@ watch(
   { immediate: true },
 );
 
-// Enabled-skills count for the `⚡ N skills active` indicator (V1 parity).
-// Shared store so the composer and the sidebar Skills badge agree.
-const skillsStore = useSkillsStore();
-const enabledSkillsCount = computed(() => skillsStore.enabledSkillsCount);
 
 // ─── Session working directory (V2 enhancement) ─────────────────────────────
 // Every conversation may set an optional `meta.workspace` override via the
@@ -1256,17 +1257,18 @@ onBeforeUnmount(() => {
 function setToolModeFromKey(modeStr: string): void {
   const tab = store.activeTab;
   if (tab === null) return;
-  const known: ReadonlySet<string> = new Set([
-    "model-build",
-    "model-hub",
-    "app-builder",
-    "code",
-    "translate",
-    "ppt",
-    "pro",
-    "gomaster",
-  ]);
-  if (known.has(modeStr)) {
+  const known: Record<string, true> = {
+    "model-build": true,
+    "model-hub": true,
+    "app-builder": true,
+    code: true,
+    translate: true,
+    ppt: true,
+    pro: true,
+    gomaster: true,
+    "aihub-device": true,
+  };
+  if (known[modeStr] === true) {
     setToolMode(modeStr as ToolModeKey);
     return;
   }
@@ -1497,21 +1499,6 @@ const {
         </div>
       </div>
 
-      <!-- Enabled skills indicator (V1 index.html:1185-1189). Icon-only pill:
-           ⚡ N (count only; the full "N skills active" phrasing lives in the
-           title tooltip on hover — mirrors the concise inline style of the
-           ctx-badge % chip). The i18n key `chat.skillsActive` is unchanged
-           (retained as the tooltip source). Shown only when N > 0. -->
-      <div
-        v-if="enabledSkillsCount > 0"
-        class="rit-skills-active"
-        data-testid="skills-active-indicator"
-        :title="t('chat.skillsActive', { n: enabledSkillsCount })"
-        :aria-label="t('chat.skillsActive', { n: enabledSkillsCount })"
-      >
-        <span aria-hidden="true">⚡</span>
-        <span>{{ enabledSkillsCount }}</span>
-      </div>
 
       <!-- Claude Code pill (T2.7-B) — V1 parity (index.html:1191-1209).
            Settings gate: hidden when forge_config.ai_coding.cc.enabled
@@ -2017,6 +2004,10 @@ const {
           <component
             :is="ModeFrameGomaster"
             v-else-if="ModeFrameGomaster && effectiveMode === 'gomaster'"
+            @exit="exitMode"
+          />
+          <ModeFrameAiHubDevice
+            v-else-if="effectiveMode === 'aihub-device'"
             @exit="exitMode"
           />
 
@@ -2673,17 +2664,6 @@ const {
   unicode-bidi: plaintext;
   text-align: left;
   font-variant-numeric: tabular-nums;
-}
-
-/* Enabled-skills indicator — V1 parity (index.html:1186 inline style:
-   flex row, 4px gap, small muted text). */
-.rit-skills-active {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: var(--text-sm, 0.8125rem);
-  color: var(--text-muted, #9aa0aa);
-  white-space: nowrap;
 }
 
 /* Sub-agent "allow question" toggle (收尾 ①). Inherits the icon-button
