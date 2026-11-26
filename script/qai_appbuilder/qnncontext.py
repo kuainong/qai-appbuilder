@@ -861,11 +861,14 @@ class QNNContext(_QNNContextBase):
                  output_data_type: str = DataType.FLOAT,
                  deviceID: int = 0,
                  coreIdsStr: str = "None",
-                 enable_graphs=None
+                 enable_graphs=None,
+                 use_extended_udma: bool = False
                  ) -> None:
         """Load a QNN model from `model_path`
         Args:
             model_path (str): model path
+            use_extended_udma (bool): Enable HTP "extended UDMA" (far-mapping)
+                for weights and spill/fill buffers at context creation.
         """
         super().__init__()
         self.model_path = model_path
@@ -936,7 +939,7 @@ class QNNContext(_QNNContextBase):
 
 
         self.m_context = appbuilder.QNNContext(model_name, model_path, backend_lib_path, system_lib_path,
-                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [])
+                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [], use_extended_udma)
         _register_context(self)
 
     @staticmethod
@@ -1110,13 +1113,16 @@ class QNNLoraContext(_QNNContextBase):
                  output_data_type: str = DataType.FLOAT,
                  deviceID: int = 0,
                  coreIdsStr: str = "None",
-                 enable_graphs=None
+                 enable_graphs=None,
+                 use_extended_udma: bool = False
                  ) -> None:
         """Load a QNN model from `model_path`
         Args:
             model_name: name of the model
             model_path (str): model path
             bin_files (str) : List of LoraAdapter class objects.
+            use_extended_udma (bool): Enable HTP "extended UDMA" (far-mapping)
+                for weights and spill/fill buffers at context creation.
         """
         super().__init__()
         self.model_name = model_name
@@ -1134,7 +1140,7 @@ class QNNLoraContext(_QNNContextBase):
         backend_lib_path, system_lib_path = self._resolve_lib_paths(backend_lib_path, system_lib_path)
 
         self.m_context = appbuilder.QNNContext(model_name, model_path, backend_lib_path, system_lib_path, m_lora_adapters,
-                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [])
+                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [], use_extended_udma)
         _register_context(self)
 
     #@timer

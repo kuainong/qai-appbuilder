@@ -20,7 +20,9 @@
 // zw: For supporting BackendExtensions.
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpDevice.h"
+#include "HTP/QnnHtpContext.h"
 
+#include "HtpExtendedUdmaOption.hpp"
 
 #include "QnnDevice.h"
 #ifdef __linux__
@@ -180,6 +182,7 @@ class QnnInferenceEngine {
   void setIsGpu(bool isGpu) { m_isGpu = isGpu; }
   void setIsCpu(bool isCpu) { m_runInCpu = isCpu; }
   void setEnabledGraphs(const std::vector<std::string>& graphNames) { m_enabledGraphs = graphNames; }
+  void setUseExtendedUdma(bool enable) { m_udmaOption.setEnabled(enable); }
 
   StatusCode initializePerformance();
   StatusCode destroyPerformance();
@@ -227,6 +230,7 @@ class QnnInferenceEngine {
   std::vector<const char *> m_enabledGraphCstr;
   QnnContext_Config_t m_enabledGraphsCfg;
   std::vector<QnnContext_Config_t *> m_contextConfigPtrs;
+  HtpExtendedUdmaOption m_udmaOption;
   bool m_debug;
   iotensor::OutputDataType m_outputDataType;
   iotensor::InputDataType m_inputDataType;
